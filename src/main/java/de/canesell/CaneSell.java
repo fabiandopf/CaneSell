@@ -47,6 +47,21 @@ import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.Scoreboard;
 import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 
+import net.fabricmc.fabric.api.event.player.UseEntityCallback;
+import net.fabricmc.fabric.api.event.player.UseItemCallback;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.util.Unit;
+import net.minecraft.world.Container;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
+import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -95,6 +110,7 @@ public class CaneSell implements ModInitializer {
 
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
         initSpawners();
+        initTools();
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registry, env) -> {
             dispatcher.register(Commands.literal("sell")
@@ -117,6 +133,19 @@ public class CaneSell implements ModInitializer {
                 for (String k : KATEGORIEN) {
                     long n = konto(p).verkauft.getOrDefault(k, 0L);
                     msg(p, String.format(Locale.GERMANY, "%s: x%.1f (%,d verkauft)", k, multi(n), n));
+                }
+                return 1;
+            }));
+            dispatcher.register(Commands.literal("sellmulti").executes(c -> {
+                ServerPlayer p = c.getSource().getPlayerOrException();
+                msg(p, "--- Deine Sellmultis ---");
+                for (String k : KATEGORIEN) {
+                    long n = konto(p).verkauft.getOrDefault(k, 0L);
+                    String name = Character.toUpperCase(k.charAt(0)) + k.substring(1).replace("oe", "ö");
+                    String rest = n >= 2_000_000 ? "Maximum erreicht"
+                            : String.format(Locale.GERMANY, "noch %,d bis x%.1f",
+                            100_000 - n % 100_000, multi(n) + 0.1);
+                    msg(p, String.format(Locale.GERMANY, "%s: x%.1f | %s", name, multi(n), rest));
                 }
                 return 1;
             }));
@@ -483,7 +512,8 @@ public class CaneSell implements ModInitializer {
     private int setShopPrice(CommandContext<CommandSourceStack> c) {
         String name = StringArgumentType.getString(c, "item");
         boolean spawner = name.startsWith("spawner_") && TYPEN.containsKey(name.substring(8));
-        if (!spawner && BuiltInRegistries.ITEM.stream().noneMatch(i -> id(i).equals(name)))
+        boolean tool = name.startsWith("tool_") && TOOLS.containsKey(name.substring(5));
+        if (!spawner && !tool && BuiltInRegistries.ITEM.stream().noneMatch(i -> id(i).equals(name)))
             return reply(c, "Unbekanntes Item: " + name);
         double value = DoubleArgumentType.getDouble(c, "betrag");
         if (value > 0) shop().preise.put(name, value);
@@ -519,7 +549,17 @@ public class CaneSell implements ModInitializer {
             links.put(24, "eier");
             box.setItem(30, icon(Items.SPAWNER, "Spawner"));
             links.put(30, "spawner");
-            box.setItem(32, icon(Items.NETHER_STAR, "Star-Tools", "Kommt bald"));
+            box.setItem(32, icon(Items.NETHER_STAR, "Star-Tools"));
+            links.put(32, "tools");
+        } else if (page.equals("tools")) {
+            int slot = 11;
+            for (var e : TOOLS.entrySet()) {
+                box.setItem(slot, icon(e.getValue().item(), e.getValue().name(), e.getValue().info(),
+                        "Preis: " + money(toolPrice(e.getKey())), "Hält 48 Stunden"));
+                links.put(slot++, "tool:" + e.getKey());
+            }
+            box.setItem(49, icon(Items.ARROW, "Zurück"));
+            links.put(49, "start");
         } else if (page.equals("spawner")) {
             int slot = 10;
             for (var e : TYPEN.entrySet()) {
@@ -563,7 +603,8 @@ public class CaneSell implements ModInitializer {
             if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
             if (links.containsKey(slot)) {
                 String page = links.get(slot);
-                if (page.startsWith("buy:")) buySpawner(p, page.substring(4));
+                if (page.startsWith("tool:")) buyTool(p, page.substring(5));
+                else if (page.startsWith("buy:")) buySpawner(p, page.substring(4));
                 else p.level().getServer().execute(() -> openShop(p, page));
             } else if (offers.containsKey(slot)) {
                 buy(p, offers.get(slot), button == 1 ? 16 : 1);
@@ -723,9 +764,11 @@ public class CaneSell implements ModInitializer {
         s.zeit += due * INTERVALL;
         int stored = s.lager.values().stream().mapToInt(Integer::intValue).sum();
         List<Item> drops = TYPEN.get(s.typ).drops();
-        for (long i = 0; i < Math.min(due, MAX_LAGER - stored); i++) {
-            s.lager.merge(id(drops.get(random.nextInt(drops.size()))), 1, Integer::sum);
-            s.xp++;
+        for (long i = 0; i < due && stored < MAX_LAGER; i++) {
+            int n = Math.min(1 + random.nextInt(3), MAX_LAGER - stored);
+            s.lager.merge(id(drops.get(random.nextInt(drops.size()))), n, Integer::sum);
+            s.xp += n;
+            stored += n;
         }
         save("spawner.json", spawner);
     }
@@ -820,10 +863,215 @@ public class CaneSell implements ModInitializer {
         }
     }
 
+    // ---------- Star-Tools ----------
+
+    record Tool(String name, Item item, String info) {}
+
+    private static final long LAUFZEIT = 48L * 60 * 60 * 1000;
+    private static final Map<String, Tool> TOOLS = new LinkedHashMap<>();
+    static {
+        TOOLS.put("pickaxe", new Tool("Star-Pickaxe", Items.NETHERITE_PICKAXE, "3x3 | Schleichen + Rechtsklick: Silk Touch"));
+        TOOLS.put("shovel", new Tool("Star-Shovel", Items.NETHERITE_SHOVEL, "Gräbt 3x3"));
+        TOOLS.put("axe", new Tool("Star-Axe", Items.NETHERITE_AXE, "Fällt Bäume | Schleichen + Rechtsklick: Silk Touch"));
+        TOOLS.put("bucket", new Tool("Star-Bucket", Items.BUCKET, "Entfernt Wasser und Lava im 3x3x3"));
+        TOOLS.put("sellaxe", new Tool("Star-Sell-Axe", Items.GOLDEN_AXE, "Kiste abbauen = Inhalt verkaufen"));
+    }
+
+    private boolean busy;
+
+    private static String tool(ItemStack s) {
+        CustomData data = s.get(DataComponents.CUSTOM_DATA);
+        return data == null ? "" : data.copyTag().getStringOr("canesell_tool", "");
+    }
+
+    private static long expiry(ItemStack s) {
+        CustomData data = s.get(DataComponents.CUSTOM_DATA);
+        return data == null ? 0 : data.copyTag().getLongOr("canesell_ende", 0L);
+    }
+
+    private static boolean active(ItemStack s, String type) {
+        return tool(s).equals(type) && expiry(s) > System.currentTimeMillis();
+    }
+
+    private double toolPrice(String type) {
+        return shop().preise.getOrDefault("tool_" + type, 2_000_000.0);
+    }
+
+    private static void describe(ItemStack s) {
+        long minutes = Math.max(0, (expiry(s) - System.currentTimeMillis()) / 60_000);
+        ItemLore lore = new ItemLore(List.of(Component.literal(TOOLS.get(tool(s)).info()),
+                Component.literal("Restzeit: " + minutes / 60 + "h " + minutes % 60 + "min")));
+        // Nur ändern, wenn nötig, sonst zuckt das Item in der Hand
+        if (!lore.equals(s.get(DataComponents.LORE))) s.set(DataComponents.LORE, lore);
+    }
+
+    private void buyTool(ServerPlayer p, String type) {
+        double value = toolPrice(type);
+        Konto k = konto(p);
+        if (k.geld < value) {
+            p.sendSystemMessage(Component.literal("Nicht genug Geld: " + money(value) + " benötigt.")
+                    .withStyle(ChatFormatting.RED));
+            return;
+        }
+        k.geld = Math.round((k.geld - value) * 100) / 100.0;
+        save("data.json", daten);
+        Tool t = TOOLS.get(type);
+        ItemStack s = new ItemStack(t.item());
+        CompoundTag tag = new CompoundTag();
+        tag.putString("canesell_tool", type);
+        tag.putLong("canesell_ende", System.currentTimeMillis() + LAUFZEIT);
+        s.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        s.set(DataComponents.CUSTOM_NAME, Component.literal(t.name()).withStyle(ChatFormatting.GOLD));
+        if (!type.equals("bucket")) s.set(DataComponents.UNBREAKABLE, Unit.INSTANCE);
+        s.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+        describe(s);
+        give(p, s);
+        p.sendSystemMessage(Component.literal("✓ Gekauft: " + t.name() + " für " + money(value))
+                .withStyle(ChatFormatting.GREEN));
+    }
+
+    private void updateTools(ServerPlayer p) {
+        Inventory inv = p.getInventory();
+        for (int i = 0; i < inv.getContainerSize(); i++) {
+            ItemStack s = inv.getItem(i);
+            if (tool(s).isEmpty()) continue;
+            if (expiry(s) <= System.currentTimeMillis()) {
+                msg(p, "Dein " + TOOLS.get(tool(s)).name() + " ist abgelaufen.");
+                inv.setItem(i, ItemStack.EMPTY);
+            } else {
+                describe(s);
+            }
+        }
+    }
+
+    private void initTools() {
+        UseItemCallback.EVENT.register((player, world, hand) -> player instanceof ServerPlayer p
+                ? useTool(p, hand) : InteractionResult.PASS);
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> player instanceof ServerPlayer p
+                ? useTool(p, hand) : InteractionResult.PASS);
+        // Kühe melken würde den Star-Bucket verbrauchen
+        UseEntityCallback.EVENT.register((player, world, hand, entity, hit) ->
+                tool(player.getItemInHand(hand)).equals("bucket") ? InteractionResult.FAIL : InteractionResult.PASS);
+
+        PlayerBlockBreakEvents.BEFORE.register((world, player, pos, state, entity) -> {
+            if (!(player instanceof ServerPlayer p) || !active(p.getMainHandItem(), "sellaxe")) return true;
+            if (!(entity instanceof ChestBlockEntity) && !(entity instanceof BarrelBlockEntity)) return true;
+            Container chest = (Container) entity;
+            List<ItemStack> sold = new ArrayList<>();
+            boolean rest = false;
+            for (int i = 0; i < chest.getContainerSize(); i++) {
+                ItemStack s = chest.getItem(i);
+                if (sellable(s)) {
+                    sold.add(s.copy());
+                    chest.setItem(i, ItemStack.EMPTY);
+                } else if (!s.isEmpty()) {
+                    rest = true;
+                }
+            }
+            chest.setChanged();
+            if (!sold.isEmpty()) sell(p, sold);
+            return !rest; // Kiste bleibt stehen, solange Unverkäufliches drin ist
+        });
+
+        PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, entity) -> {
+            if (busy || !(player instanceof ServerPlayer p)) return;
+            ItemStack held = p.getMainHandItem();
+            busy = true;
+            try {
+                if (active(held, "pickaxe") && state.is(BlockTags.MINEABLE_WITH_PICKAXE)) area(p, pos, "pickaxe");
+                if (active(held, "shovel") && state.is(BlockTags.MINEABLE_WITH_SHOVEL)) area(p, pos, "shovel");
+                if (active(held, "axe") && state.is(BlockTags.LOGS)) fell(p, pos);
+            } finally {
+                busy = false;
+            }
+        });
+    }
+
+    private InteractionResult useTool(ServerPlayer p, InteractionHand hand) {
+        ItemStack s = p.getItemInHand(hand);
+        String type = tool(s);
+        if (p.isSpectator() || type.isEmpty() || !active(s, type)) return InteractionResult.PASS;
+        if (type.equals("bucket")) {
+            scoop(p, s);
+            return InteractionResult.SUCCESS;
+        }
+        if (!p.isShiftKeyDown() || !(type.equals("pickaxe") || type.equals("axe"))) return InteractionResult.PASS;
+        if (s.getEnchantments().isEmpty()) {
+            s.enchant(p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT)
+                    .getOrThrow(Enchantments.SILK_TOUCH), 1);
+            msg(p, "Silk Touch an");
+        } else {
+            s.set(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
+            msg(p, "Silk Touch aus");
+        }
+        return InteractionResult.SUCCESS;
+    }
+
+    private void scoop(ServerPlayer p, ItemStack bucket) {
+        if (!(p.pick(5.0, 0f, true) instanceof BlockHitResult hit) || hit.getType() == HitResult.Type.MISS) return;
+        for (BlockPos pos : BlockPos.betweenClosed(hit.getBlockPos().offset(-1, -1, -1),
+                hit.getBlockPos().offset(1, 1, 1))) {
+            var state = p.level().getBlockState(pos);
+            if ((state.is(Blocks.WATER) || state.is(Blocks.LAVA))
+                    && p.mayUseItemAt(pos, Direction.UP, bucket)) {
+                p.level().setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
+            }
+        }
+    }
+
+    // 3x3 in der Ebene, auf die der Spieler schaut
+    private void area(ServerPlayer p, BlockPos center, String type) {
+        var tag = type.equals("pickaxe") ? BlockTags.MINEABLE_WITH_PICKAXE : BlockTags.MINEABLE_WITH_SHOVEL;
+        boolean flat = Math.abs(p.getXRot()) > 45;
+        Direction side = p.getDirection().getClockWise();
+        Direction up = flat ? p.getDirection() : Direction.UP;
+        for (int a = -1; a <= 1; a++) {
+            for (int b = -1; b <= 1; b++) {
+                BlockPos pos = center.relative(side, a).relative(up, b);
+                var state = p.level().getBlockState(pos);
+                if (!pos.equals(center) && state.is(tag) && !state.hasBlockEntity()
+                        && state.getDestroySpeed(p.level(), pos) >= 0) {
+                    p.gameMode.destroyBlock(pos);
+                }
+            }
+        }
+    }
+
+    // Stämme und natürliche Blätter. Ohne natürliche Blätter passiert nichts (schützt Häuser).
+    private void fell(ServerPlayer p, BlockPos start) {
+        Map<BlockPos, Integer> found = new LinkedHashMap<>();
+        Deque<BlockPos> queue = new ArrayDeque<>();
+        found.put(start, 0);
+        queue.add(start);
+        boolean leaves = false;
+        while (!queue.isEmpty() && found.size() < 500) {
+            BlockPos from = queue.poll();
+            int depth = found.get(from);
+            for (BlockPos near : BlockPos.betweenClosed(from.offset(-1, -1, -1), from.offset(1, 1, 1))) {
+                BlockPos pos = near.immutable();
+                if (found.containsKey(pos)) continue;
+                var state = p.level().getBlockState(pos);
+                boolean leaf = state.is(BlockTags.LEAVES) && state.hasProperty(LeavesBlock.PERSISTENT)
+                        && !state.getValue(LeavesBlock.PERSISTENT);
+                // Stämme nur von Stämmen aus, sonst springt es zum Nachbarbaum
+                boolean log = depth == 0 && state.is(BlockTags.LOGS);
+                if (log || (leaf && depth < 4)) {
+                    found.put(pos, log ? 0 : depth + 1);
+                    queue.add(pos);
+                    leaves |= leaf;
+                }
+            }
+        }
+        if (!leaves) return;
+        found.remove(start);
+        found.keySet().forEach(p.gameMode::destroyBlock);
+    }
+
     // ---------- Geld-Anzeige rechts ----------
 
     private void tick(MinecraftServer server) {
         if (++ticks % 20 != 0) return;
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) updateTools(p);
         for (var level : server.getAllLevels()) {
             for (Spawner s : spawner.liste.values()) {
                 BlockPos pos = BlockPos.of(s.pos);
