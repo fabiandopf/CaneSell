@@ -164,7 +164,8 @@ public class CaneSell implements ModInitializer {
         for (ItemStack s : items) {
             if (s.isEmpty()) continue;
             if (!sellable(s)) {
-                p.getInventory().placeItemBackInInventory(s);
+              p.getInventory().add(s);
+if (!s.isEmpty()) p.level().addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(p.level(), p.getX(), p.getY(), p.getZ(), s));
                 continue;
             }
             String cat = category(s);
