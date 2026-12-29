@@ -2,28 +2,48 @@ package de.canesell;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.mojang.brigadier.arguments.DoubleArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.numbers.BlankFormat;
+import net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket;
+import net.minecraft.network.protocol.game.ClientboundSetObjectivePacket;
+import net.minecraft.network.protocol.game.ClientboundSetScorePacket;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.SimpleMenuProvider;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.ChestMenu;
+import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.scores.DisplaySlot;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.Scoreboard;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 
 public class CaneSell implements ModInitializer {
@@ -33,55 +53,66 @@ public class CaneSell implements ModInitializer {
         Map<String, Long> verkauft = new HashMap<>();
     }
 
-    static class Config {
-        double standardpreis = 0.1;
-        Map<String, Double> preise = new LinkedHashMap<>();
-        Map<String, List<String>> kategorien = new LinkedHashMap<>();
-        TreeMap<String, Double> stufen = new TreeMap<>();
-    }
-
     static class Daten {
         Map<String, Konto> spieler = new HashMap<>();
     }
 
+    static class Preise {
+        Map<String, Double> preise = new TreeMap<>();
+    }
+
+    private static final List<String> KATEGORIEN = List.of("pflanzen", "bloecke", "redstone", "erze",
+            "mobdrops", "essen", "holz", "nether", "end", "sonstiges");
+
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
     private final Path dir = FabricLoader.getInstance().getConfigDir().resolve("canesell");
-    private Config config;
+    private final Set<Object> hud = Collections.newSetFromMap(new WeakHashMap<>());
+    private Preise preise;
     private Daten daten;
+    private int ticks;
 
     @Override
     public void onInitialize() {
         try {
             Files.createDirectories(dir);
-            config = load("config.json", Config.class, defaults());
-            daten = load("data.json", Daten.class, new Daten());
+            Path data = dir.resolve("data.json");
+            daten = Files.exists(data) ? gson.fromJson(Files.readString(data), Daten.class) : new Daten();
         } catch (IOException e) {
             throw new IllegalStateException("CaneSell konnte nicht laden", e);
         }
 
+        ServerTickEvents.END_SERVER_TICK.register(this::tick);
+
         CommandRegistrationCallback.EVENT.register((dispatcher, registry, env) -> {
             dispatcher.register(Commands.literal("sell")
-                    .executes(this::menu)
+                    .executes(this::sellMenu)
                     .then(Commands.literal("hand").executes(this::hand))
                     .then(Commands.literal("all").executes(this::all)));
-            dispatcher.register(Commands.literal("bal").executes(c -> {
-                ServerPlayer p = c.getSource().getPlayerOrException();
-                msg(p, "Kontostand: " + money(konto(p).geld));
+            for (String name : List.of("money", "bal")) {
+                dispatcher.register(Commands.literal(name).executes(c -> {
+                    ServerPlayer p = c.getSource().getPlayerOrException();
+                    msg(p, "Kontostand: " + money(konto(p).geld));
+                    return 1;
+                }));
+            }
+            dispatcher.register(Commands.literal("sellpreise").executes(c -> {
+                openPrices(c.getSource().getPlayerOrException(), 0);
                 return 1;
             }));
             dispatcher.register(Commands.literal("multi").executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException();
-                for (String k : List.of("pflanzen", "bloecke", "erze", "mobdrops", "sonstiges")) {
+                for (String k : KATEGORIEN) {
                     long n = konto(p).verkauft.getOrDefault(k, 0L);
-                    msg(p, k + ": x" + multi(n) + " (" + n + " verkauft)");
+                    msg(p, String.format(Locale.GERMANY, "%s: x%.1f (%,d verkauft)", k, multi(n), n));
                 }
                 return 1;
             }));
             dispatcher.register(Commands.literal("worth").executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException();
                 ItemStack s = p.getMainHandItem();
-                if (s.isEmpty()) msg(p, "Du hältst nichts in der Hand.");
-                else msg(p, id(s) + ": " + money(price(s)) + " (ohne Multi)");
+                if (price(s.getItem()) <= 0) msg(p, "Nicht verkaufbar.");
+                else msg(p, "Stück: " + money(price(s.getItem()))
+                        + " | Stapel: " + money(price(s.getItem()) * s.getCount()));
                 return 1;
             }));
             dispatcher.register(Commands.literal("baltop").executes(c -> {
@@ -90,15 +121,129 @@ public class CaneSell implements ModInitializer {
                         .limit(10).toList();
                 c.getSource().sendSystemMessage(Component.literal("--- Baltop ---"));
                 for (int i = 0; i < top.size(); i++) {
-                    String line = (i + 1) + ". " + top.get(i).name + ": " + money(top.get(i).geld);
-                    c.getSource().sendSystemMessage(Component.literal(line));
+                    c.getSource().sendSystemMessage(Component.literal(
+                            (i + 1) + ". " + top.get(i).name + ": " + money(top.get(i).geld)));
                 }
                 return 1;
             }));
+            // /caneadmin preis <item> <betrag>, Betrag 0 = nicht verkaufbar
+            dispatcher.register(Commands.literal("caneadmin")
+                    .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                    .executes(c -> reply(c, "/caneadmin preis <item> <betrag> (0 entfernt) | reload | reset"))
+                    .then(Commands.literal("preis")
+                            .then(Commands.argument("item", StringArgumentType.word())
+                                    .then(Commands.argument("betrag", DoubleArgumentType.doubleArg(0, 1e9))
+                                            .executes(this::setPrice))))
+                    .then(Commands.literal("reload").executes(c -> {
+                        preise = null;
+                        return reply(c, "Preise neu geladen.");
+                    }))
+                    .then(Commands.literal("reset").executes(c -> {
+                        preise = defaults();
+                        save("preise.json", preise);
+                        return reply(c, "Standardpreise wiederhergestellt.");
+                    })));
         });
     }
 
-    private int menu(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+    private int reply(CommandContext<CommandSourceStack> c, String text) {
+        c.getSource().sendSystemMessage(Component.literal(text));
+        return 1;
+    }
+
+    private int setPrice(CommandContext<CommandSourceStack> c) {
+        String name = StringArgumentType.getString(c, "item");
+        boolean exists = BuiltInRegistries.ITEM.stream().anyMatch(i -> id(i).equals(name));
+        if (!exists) return reply(c, "Unbekanntes Item: " + name);
+        double value = DoubleArgumentType.getDouble(c, "betrag");
+        preise().preise.put(name, value);
+        save("preise.json", preise);
+        return reply(c, name + " kostet jetzt " + money(value));
+    }
+
+    // ---------- Preise und Kategorien ----------
+
+    private Preise preise() {
+        if (preise != null) return preise;
+        Path path = dir.resolve("preise.json");
+        try {
+            if (Files.exists(path)) {
+                preise = gson.fromJson(Files.readString(path), Preise.class);
+                return preise;
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("preise.json nicht lesbar", e);
+        }
+        preise = defaults();
+        save("preise.json", preise);
+        return preise;
+    }
+
+    private static Preise defaults() {
+        Preise result = new Preise();
+        for (Item item : BuiltInRegistries.ITEM) {
+            String n = id(item);
+            boolean gesperrt = item == Items.AIR || n.endsWith("spawn_egg") || n.contains("command_block")
+                    || n.contains("spawner") || n.startsWith("structure_") || n.startsWith("test_")
+                    || List.of("bedrock", "barrier", "light", "jigsaw", "debug_stick", "knowledge_book",
+                    "end_portal_frame", "reinforced_deepslate").contains(n);
+            if (!gesperrt) result.preise.put(n, 0.1);
+        }
+        String liste = "sugar_cane=8 sugar=1 paper=1 wheat=3 carrot=2 potato=2 beetroot=2 nether_wart=3 "
+                + "melon_slice=1 melon=5 pumpkin=4 cactus=2 bamboo=0.5 cobblestone=0.5 stone=0.8 oak_log=2 "
+                + "spruce_log=2 birch_log=2 jungle_log=2 acacia_log=2 dark_oak_log=2 cherry_log=2 "
+                + "mangrove_log=2 coal=4 coal_block=36 raw_iron=8 iron_ingot=10 iron_block=90 raw_gold=10 "
+                + "gold_ingot=12 gold_block=108 emerald=30 emerald_block=270 diamond=80 diamond_block=720 "
+                + "netherite_scrap=300 netherite_ingot=1300 rotten_flesh=1 bone=3 string=3 gunpowder=5 "
+                + "spider_eye=2 blaze_rod=8 leather=3 beef=2 arrow=0.5 ender_pearl=10 nether_star=5000 "
+                + "elytra=3000 totem_of_undying=200 shulker_shell=100 chorus_fruit=1 quartz=3 glowstone_dust=1";
+        for (String e : liste.split(" ")) {
+            String[] kv = e.split("=");
+            if (result.preise.containsKey(kv[0])) result.preise.put(kv[0], Double.parseDouble(kv[1]));
+        }
+        return result;
+    }
+
+    private double price(Item item) {
+        return preise().preise.getOrDefault(id(item), 0.0);
+    }
+
+    private static String id(Item item) {
+        return BuiltInRegistries.ITEM.getKey(item).getPath();
+    }
+
+    private static boolean has(String n, String... parts) {
+        for (String part : parts) if (n.contains(part)) return true;
+        return false;
+    }
+
+    private static String category(ItemStack s) {
+        String n = id(s.getItem());
+        if (has(n, "end_stone", "chorus", "purpur", "shulker", "elytra", "dragon")) return "end";
+        if (has(n, "nether_brick", "netherrack", "quartz", "glowstone", "soul_", "blackstone", "basalt",
+                "crimson", "warped")) return "nether";
+        if (has(n, "redstone", "piston", "repeater", "comparator", "hopper", "observer", "dispenser",
+                "dropper", "lever")) return "redstone";
+        if (has(n, "diamond", "emerald", "iron_ingot", "iron_block", "iron_nugget", "raw_", "gold_",
+                "coal", "lapis", "copper_ingot", "amethyst", "netherite", "_ore")) return "erze";
+        if (List.of("bone", "string", "gunpowder", "rotten_flesh", "spider_eye", "blaze_rod", "ender_pearl",
+                "slime_ball", "leather", "feather", "ghast_tear", "phantom_membrane").contains(n)) return "mobdrops";
+        if (has(n, "sugar_cane", "wheat", "cactus", "bamboo", "sapling", "seeds", "flower", "tulip",
+                "dandelion", "poppy", "orchid", "pumpkin", "nether_wart", "vine", "kelp")
+                || n.equals("melon")) return "pflanzen";
+        if (s.has(DataComponents.FOOD)) return "essen";
+        if (has(n, "_log", "_wood", "planks")) return "holz";
+        return s.getItem() instanceof BlockItem ? "bloecke" : "sonstiges";
+    }
+
+    // Start x1,0, je 100.000 verkaufte Items +0,1, höchstens x3,0
+    private static double multi(long sold) {
+        return 1.0 + Math.min(20, sold / 100_000) / 10.0;
+    }
+
+    // ---------- Verkaufen ----------
+
+    private int sellMenu(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
         ServerPlayer p = c.getSource().getPlayerOrException();
         SimpleContainer box = new SimpleContainer(54);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SellMenu(syncId, inv, box),
@@ -154,37 +299,115 @@ public class CaneSell implements ModInitializer {
     private boolean sellable(ItemStack s) {
         return !s.isEmpty()
                 && ItemStack.isSameItemSameComponents(s, new ItemStack(s.getItem()))
-                && price(s) > 0;
+                && price(s.getItem()) > 0;
     }
 
     private void sell(ServerPlayer p, List<ItemStack> items) {
         Konto k = konto(p);
         double total = 0;
+        long amount = 0;
+        Set<String> names = new HashSet<>();
         Map<String, Long> counts = new HashMap<>();
         for (ItemStack s : items) {
             if (s.isEmpty()) continue;
             if (!sellable(s)) {
-              p.getInventory().add(s);
-if (!s.isEmpty()) p.level().addFreshEntity(new net.minecraft.world.entity.item.ItemEntity(p.level(), p.getX(), p.getY(), p.getZ(), s));
+                p.getInventory().add(s);
+                if (!s.isEmpty()) p.level().addFreshEntity(
+                        new ItemEntity(p.level(), p.getX(), p.getY(), p.getZ(), s));
                 continue;
             }
             String cat = category(s);
-            total += price(s) * s.getCount() * multi(k.verkauft.getOrDefault(cat, 0L));
+            total += price(s.getItem()) * s.getCount() * multi(k.verkauft.getOrDefault(cat, 0L));
+            amount += s.getCount();
+            names.add(new ItemStack(s.getItem()).getHoverName().getString());
             counts.merge(cat, (long) s.getCount(), Long::sum);
         }
-        if (counts.isEmpty()) {
-            msg(p, "Nichts verkauft.");
+        if (amount == 0) {
+            p.sendSystemMessage(Component.literal("Nichts verkauft.").withStyle(ChatFormatting.RED));
             return;
         }
         counts.forEach((cat, n) -> k.verkauft.merge(cat, n, Long::sum));
-        k.geld += total;
-        try {
-            Files.writeString(dir.resolve("data.json"), gson.toJson(daten));
-        } catch (IOException e) {
-            System.err.println("CaneSell: Speichern fehlgeschlagen: " + e.getMessage());
-        }
-        msg(p, "Verkauft für " + money(total));
+        total = Math.round(total * 100) / 100.0;
+        k.geld = Math.round((k.geld + total) * 100) / 100.0;
+        save("data.json", daten);
+        String what = names.size() == 1 ? names.iterator().next() : "Items";
+        p.sendSystemMessage(Component.literal("✓ Verkauf erfolgreich! Du hast " + amount + "x " + what
+                + " für " + money(total) + " verkauft.").withStyle(ChatFormatting.GREEN));
+        MinecraftServer server = p.level().getServer();
+        String n = p.getScoreboardName();
+        server.getCommands().performPrefixedCommand(server.createCommandSourceStack().withSuppressedOutput(),
+                "execute at " + n + " run playsound minecraft:block.note_block.bell player " + n);
     }
+
+    // ---------- Preisliste ----------
+
+    private void openPrices(ServerPlayer p, int page) {
+        List<Item> items = BuiltInRegistries.ITEM.stream().filter(i -> price(i) > 0)
+                .sorted(Comparator.comparingDouble((Item i) -> price(i)).reversed()).toList();
+        int pages = Math.max(1, (items.size() + 44) / 45);
+        int current = Math.max(0, Math.min(page, pages - 1));
+        SimpleContainer box = new SimpleContainer(54);
+        for (int i = 0; i < 45 && current * 45 + i < items.size(); i++) {
+            Item item = items.get(current * 45 + i);
+            ItemStack s = new ItemStack(item);
+            s.set(DataComponents.LORE, new ItemLore(List.of(Component.literal("Verkauf: " + money(price(item))))));
+            box.setItem(i, s);
+        }
+        box.setItem(45, button("Zurück"));
+        box.setItem(53, button("Weiter"));
+        p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new PriceMenu(syncId, inv, box, current),
+                Component.literal("Preise " + (current + 1) + "/" + pages)));
+    }
+
+    private static ItemStack button(String name) {
+        ItemStack s = new ItemStack(Items.ARROW);
+        s.set(DataComponents.CUSTOM_NAME, Component.literal(name));
+        return s;
+    }
+
+    private class PriceMenu extends ChestMenu {
+        private final int page;
+
+        PriceMenu(int syncId, Inventory inv, SimpleContainer box, int page) {
+            super(MenuType.GENERIC_9x6, syncId, inv, box, 6);
+            this.page = page;
+        }
+
+        // Nur ansehen: nichts kann herausgenommen werden
+        @Override
+        public void clicked(int slot, int button, ContainerInput input, Player player) {
+            sendAllDataToRemote();
+            if (player instanceof ServerPlayer p && (slot == 45 || slot == 53)) {
+                int next = slot == 45 ? page - 1 : page + 1;
+                p.level().getServer().execute(() -> openPrices(p, next));
+            }
+        }
+
+        @Override
+        public ItemStack quickMoveStack(Player player, int slot) {
+            return ItemStack.EMPTY;
+        }
+    }
+
+    // ---------- Geld-Anzeige rechts ----------
+
+    private void tick(MinecraftServer server) {
+        if (++ticks % 20 != 0) return;
+        Objective o = new Objective(new Scoreboard(), "canesell", ObjectiveCriteria.DUMMY,
+                Component.literal("CaneSell").withStyle(ChatFormatting.GREEN),
+                ObjectiveCriteria.RenderType.INTEGER, false, null);
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            if (hud.add(p.connection)) {
+                p.connection.send(new ClientboundSetObjectivePacket(o, 0));
+                p.connection.send(new ClientboundSetDisplayObjectivePacket(DisplaySlot.SIDEBAR, o));
+            }
+            p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 0,
+                    Optional.of(Component.literal("Geld: " + money(konto(p).geld))),
+                    Optional.of(BlankFormat.INSTANCE)));
+        }
+    }
+
+    // ---------- Speichern ----------
 
     private Konto konto(ServerPlayer p) {
         Konto k = daten.spieler.computeIfAbsent(p.getStringUUID(), x -> new Konto());
@@ -192,67 +415,18 @@ if (!s.isEmpty()) p.level().addFreshEntity(new net.minecraft.world.entity.item.I
         return k;
     }
 
-    private <T> T load(String file, Class<T> type, T fallback) throws IOException {
-        Path path = dir.resolve(file);
-        if (Files.exists(path)) return gson.fromJson(Files.readString(path), type);
-        Files.writeString(path, gson.toJson(fallback));
-        return fallback;
-    }
-
-    private static Config defaults() {
-        Config c = new Config();
-        String preise = "sugar_cane=8 sugar=1 paper=1 wheat=3 carrot=2 potato=2 beetroot=2 nether_wart=3 "
-                + "melon_slice=1 melon=5 pumpkin=4 cactus=2 bamboo=0.5 cobblestone=0.5 stone=0.8 oak_log=2 "
-                + "oak_planks=0.4 coal=4 coal_block=36 raw_iron=8 iron_ingot=10 iron_block=90 gold_ingot=12 "
-                + "gold_block=108 emerald=30 emerald_block=270 diamond=80 diamond_block=720 rotten_flesh=1 "
-                + "bone=3 string=3 gunpowder=5 ender_pearl=10";
-        for (String e : preise.split(" ")) {
-            String[] kv = e.split("=");
-            c.preise.put(kv[0], Double.parseDouble(kv[1]));
+    private void save(String file, Object value) {
+        try {
+            Path tmp = dir.resolve(file + ".tmp");
+            Files.writeString(tmp, gson.toJson(value));
+            Files.move(tmp, dir.resolve(file), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            System.err.println("CaneSell: Speichern fehlgeschlagen: " + e.getMessage());
         }
-        c.kategorien.put("pflanzen", List.of("sugar_cane", "wheat", "carrot", "potato", "beetroot",
-                "nether_wart", "melon_slice", "melon", "pumpkin", "cactus", "bamboo"));
-        c.kategorien.put("erze", List.of("coal", "coal_block", "raw_iron", "iron_ingot", "iron_block",
-                "gold_ingot", "gold_block", "emerald", "emerald_block", "diamond", "diamond_block"));
-        c.kategorien.put("mobdrops", List.of("rotten_flesh", "bone", "string", "gunpowder", "ender_pearl"));
-        c.stufen.put("0", 1.0);
-        c.stufen.put("1000", 1.25);
-        c.stufen.put("5000", 1.5);
-        c.stufen.put("20000", 2.0);
-        c.stufen.put("100000", 3.0);
-        return c;
-    }
-
-    private static String id(ItemStack s) {
-        return BuiltInRegistries.ITEM.getKey(s.getItem()).getPath();
-    }
-
-    private double price(ItemStack s) {
-        return config.preise.getOrDefault(id(s), config.standardpreis);
-    }
-
-    private String category(ItemStack s) {
-        for (var e : config.kategorien.entrySet()) {
-            if (e.getValue().contains(id(s))) return e.getKey();
-        }
-        return s.getItem() instanceof BlockItem ? "bloecke" : "sonstiges";
-    }
-
-    private double multi(long sold) {
-        double result = 1;
-        long best = -1;
-        for (var e : config.stufen.entrySet()) {
-            long t = Long.parseLong(e.getKey());
-            if (sold >= t && t > best) {
-                best = t;
-                result = e.getValue();
-            }
-        }
-        return result;
     }
 
     private static String money(double v) {
-        return String.format(Locale.GERMANY, "%,.2f$", v);
+        return String.format(Locale.GERMANY, "%,.2f $", v);
     }
 
     private static void msg(ServerPlayer p, String text) {
