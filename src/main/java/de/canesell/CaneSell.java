@@ -41,6 +41,10 @@ import net.minecraft.world.scores.Scoreboard;
 import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -150,9 +154,9 @@ public class CaneSell implements ModInitializer {
                     }))
                     .then(Commands.literal("reset").executes(c -> {
                         preise = defaults();
-                        save("preise.json", preise);
+                        save("preise3.json", preise);
                         shop = shopDefaults();
-                        save("shop.json", shop);
+                        save("shop3.json", shop);
                         return reply(c, "Standardpreise wiederhergestellt.");
                     })));
         });
@@ -169,7 +173,7 @@ public class CaneSell implements ModInitializer {
         if (!exists) return reply(c, "Unbekanntes Item: " + name);
         double value = DoubleArgumentType.getDouble(c, "betrag");
         preise().preise.put(name, value);
-        save("preise.json", preise);
+        save("preise3.json", preise);
         return reply(c, name + " kostet jetzt " + money(value));
     }
 
@@ -177,7 +181,7 @@ public class CaneSell implements ModInitializer {
 
     private Preise preise() {
         if (preise != null) return preise;
-        Path path = dir.resolve("preise.json");
+        Path path = dir.resolve("preise3.json");
         try {
             if (Files.exists(path)) {
                 preise = gson.fromJson(Files.readString(path), Preise.class);
@@ -187,7 +191,7 @@ public class CaneSell implements ModInitializer {
             throw new IllegalStateException("preise.json nicht lesbar", e);
         }
         preise = defaults();
-        save("preise.json", preise);
+        save("preise3.json", preise);
         return preise;
     }
 
@@ -199,7 +203,11 @@ public class CaneSell implements ModInitializer {
                     || n.contains("spawner") || n.startsWith("structure_") || n.startsWith("test_")
                     || List.of("bedrock", "barrier", "light", "jigsaw", "debug_stick", "knowledge_book",
                     "end_portal_frame", "reinforced_deepslate").contains(n);
-            if (!gesperrt) result.preise.put(n, 0.1);
+            // Grundpreis je nach Item verschieden (0,1 bis 0,5 vor dem Mal-10)
+            double basis = (1 + Math.floorMod(n.hashCode(), 5)) / 10.0;
+            // Stufen, Knöpfe und Stöcke niedrig, damit Craften kein Gewinn-Trick wird
+            if (n.endsWith("_slab") || n.endsWith("_button") || n.equals("stick")) basis = 0.1;
+            if (!gesperrt) result.preise.put(n, basis);
         }
         String liste = "sugar_cane=8 sugar=1 paper=1 wheat=3 carrot=2 potato=2 beetroot=2 nether_wart=3 "
                 + "melon_slice=1 melon=5 pumpkin=4 cactus=2 bamboo=0.5 cobblestone=0.5 stone=0.8 oak_log=2 "
@@ -212,6 +220,33 @@ public class CaneSell implements ModInitializer {
         for (String e : liste.split(" ")) {
             String[] kv = e.split("=");
             if (result.preise.containsKey(kv[0])) result.preise.put(kv[0], Double.parseDouble(kv[1]));
+        }
+        String selten = "heavy_core=5000 mace=5100 ancient_debris=400 netherite_scrap=450 netherite_ingot=2000 "
+                + "netherite_block=18000 netherite_upgrade_smithing_template=500 enchanted_golden_apple=3000 "
+                + "golden_apple=100 dragon_egg=20000 dragon_head=1000 wither_skeleton_skull=500 beacon=5100 "
+                + "trident=800 heart_of_the_sea=600 echo_shard=150 trial_key=50 ominous_trial_key=150 "
+                + "breeze_rod=20 ghast_tear=30 phantom_membrane=10 slime_ball=4 saddle=100 name_tag=100 "
+                + "sponge=100 obsidian=5 crying_obsidian=8 amethyst_shard=4 redstone=1 redstone_block=9 "
+                + "lapis_lazuli=3 lapis_block=27 copper_ingot=3 copper_block=27 iron_nugget=1 gold_nugget=1.2 "
+                + "diamond_ore=90 deepslate_diamond_ore=95 emerald_ore=35 deepslate_emerald_ore=40";
+        for (String e : selten.split(" ")) {
+            String[] kv = e.split("=");
+            if (result.preise.containsKey(kv[0])) result.preise.put(kv[0], Double.parseDouble(kv[1]));
+        }
+        // Rüstung und Werkzeug: Materialwert mal Anzahl im Rezept
+        String[] teile = {"helmet", "chestplate", "leggings", "boots", "sword", "pickaxe", "axe", "shovel",
+                "hoe", "spear"};
+        int[] anzahl = {5, 8, 7, 4, 2, 3, 3, 1, 2, 1};
+        Map<String, Integer> material = Map.of("leather", 3, "copper", 3, "iron", 10, "golden", 12,
+                "chainmail", 12, "diamond", 80);
+        for (int i = 0; i < teile.length; i++) {
+            for (var m : material.entrySet()) {
+                String key = m.getKey() + "_" + teile[i];
+                if (result.preise.containsKey(key)) result.preise.put(key, (double) m.getValue() * anzahl[i]);
+            }
+            // Netherite = Diamant-Teil + Barren + Vorlage
+            String key = "netherite_" + teile[i];
+            if (result.preise.containsKey(key)) result.preise.put(key, 80.0 * anzahl[i] + 2500);
         }
         // Alle Verkaufspreise mal 10
         result.preise.replaceAll((name, value) -> value * 10);
@@ -407,7 +442,7 @@ public class CaneSell implements ModInitializer {
 
     private Preise shop() {
         if (shop != null) return shop;
-        Path path = dir.resolve("shop.json");
+        Path path = dir.resolve("shop3.json");
         try {
             if (Files.exists(path)) {
                 shop = gson.fromJson(Files.readString(path), Preise.class);
@@ -417,7 +452,7 @@ public class CaneSell implements ModInitializer {
             throw new IllegalStateException("shop.json nicht lesbar", e);
         }
         shop = shopDefaults();
-        save("shop.json", shop);
+        save("shop3.json", shop);
         return shop;
     }
 
@@ -443,7 +478,7 @@ public class CaneSell implements ModInitializer {
         double value = DoubleArgumentType.getDouble(c, "betrag");
         if (value > 0) shop().preise.put(name, value);
         else shop().preise.remove(name);
-        save("shop.json", shop);
+        save("shop3.json", shop);
         return reply(c, value > 0 ? name + " kostet im Shop " + money(value) : name + " aus dem Shop entfernt.");
     }
 
@@ -580,8 +615,15 @@ public class CaneSell implements ModInitializer {
         }
     }
 
+    // 950 $, 12,5K $, 2M $ (abgerundet, damit nie zu viel angezeigt wird)
     private static String money(double v) {
-        return String.format(Locale.GERMANY, "%,.2f $", v);
+        String unit = "";
+        if (v >= 1_000_000_000) { v /= 1_000_000_000; unit = "B"; }
+        else if (v >= 1_000_000) { v /= 1_000_000; unit = "M"; }
+        else if (v >= 1_000) { v /= 1_000; unit = "K"; }
+        DecimalFormat format = new DecimalFormat("0.##", DecimalFormatSymbols.getInstance(Locale.GERMANY));
+        format.setRoundingMode(RoundingMode.DOWN);
+        return format.format(BigDecimal.valueOf(v)) + unit + " $";
     }
 
     private static void msg(ServerPlayer p, String text) {
