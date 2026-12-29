@@ -213,6 +213,8 @@ public class CaneSell implements ModInitializer {
             String[] kv = e.split("=");
             if (result.preise.containsKey(kv[0])) result.preise.put(kv[0], Double.parseDouble(kv[1]));
         }
+        // Alle Verkaufspreise mal 10
+        result.preise.replaceAll((name, value) -> value * 10);
         return result;
     }
 
@@ -429,6 +431,8 @@ public class CaneSell implements ModInitializer {
             String[] kv = e.split("=");
             result.preise.put(kv[0], Double.parseDouble(kv[1]));
         }
+        // Shop mal 10, das Villager-Ei bleibt bei 2 Millionen
+        result.preise.replaceAll((name, value) -> name.equals("villager_spawn_egg") ? value : value * 10);
         return result;
     }
 
