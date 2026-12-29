@@ -68,6 +68,7 @@ public class CaneSell implements ModInitializer {
     private final Path dir = FabricLoader.getInstance().getConfigDir().resolve("canesell");
     private final Set<Object> hud = Collections.newSetFromMap(new WeakHashMap<>());
     private Preise preise;
+    private Preise shop;
     private Daten daten;
     private int ticks;
 
@@ -126,21 +127,32 @@ public class CaneSell implements ModInitializer {
                 }
                 return 1;
             }));
+            dispatcher.register(Commands.literal("shop").executes(c -> {
+                openShop(c.getSource().getPlayerOrException(), "start");
+                return 1;
+            }));
             // /caneadmin preis <item> <betrag>, Betrag 0 = nicht verkaufbar
             dispatcher.register(Commands.literal("caneadmin")
                     .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
-                    .executes(c -> reply(c, "/caneadmin preis <item> <betrag> (0 entfernt) | reload | reset"))
+                    .executes(c -> reply(c, "/caneadmin preis <item> <betrag> (0 entfernt) | shop <item> <betrag> | reload | reset"))
                     .then(Commands.literal("preis")
                             .then(Commands.argument("item", StringArgumentType.word())
                                     .then(Commands.argument("betrag", DoubleArgumentType.doubleArg(0, 1e9))
                                             .executes(this::setPrice))))
+                    .then(Commands.literal("shop")
+                            .then(Commands.argument("item", StringArgumentType.word())
+                                    .then(Commands.argument("betrag", DoubleArgumentType.doubleArg(0, 1e12))
+                                            .executes(this::setShopPrice))))
                     .then(Commands.literal("reload").executes(c -> {
                         preise = null;
+                        shop = null;
                         return reply(c, "Preise neu geladen.");
                     }))
                     .then(Commands.literal("reset").executes(c -> {
                         preise = defaults();
                         save("preise.json", preise);
+                        shop = shopDefaults();
+                        save("shop.json", shop);
                         return reply(c, "Standardpreise wiederhergestellt.");
                     })));
         });
@@ -387,6 +399,145 @@ public class CaneSell implements ModInitializer {
         public ItemStack quickMoveStack(Player player, int slot) {
             return ItemStack.EMPTY;
         }
+    }
+
+    // ---------- Shop ----------
+
+    private Preise shop() {
+        if (shop != null) return shop;
+        Path path = dir.resolve("shop.json");
+        try {
+            if (Files.exists(path)) {
+                shop = gson.fromJson(Files.readString(path), Preise.class);
+                return shop;
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("shop.json nicht lesbar", e);
+        }
+        shop = shopDefaults();
+        save("shop.json", shop);
+        return shop;
+    }
+
+    private static Preise shopDefaults() {
+        Preise result = new Preise();
+        String liste = "bread=10 cooked_beef=20 baked_potato=10 golden_carrot=50 golden_apple=500 "
+                + "cooked_chicken=15 cooked_porkchop=20 redstone=5 redstone_torch=10 repeater=25 "
+                + "comparator=50 piston=40 sticky_piston=60 hopper=150 observer=50 dispenser=50 "
+                + "dropper=30 lever=5 redstone_lamp=40 villager_spawn_egg=2000000";
+        for (String e : liste.split(" ")) {
+            String[] kv = e.split("=");
+            result.preise.put(kv[0], Double.parseDouble(kv[1]));
+        }
+        return result;
+    }
+
+    private int setShopPrice(CommandContext<CommandSourceStack> c) {
+        String name = StringArgumentType.getString(c, "item");
+        if (BuiltInRegistries.ITEM.stream().noneMatch(i -> id(i).equals(name)))
+            return reply(c, "Unbekanntes Item: " + name);
+        double value = DoubleArgumentType.getDouble(c, "betrag");
+        if (value > 0) shop().preise.put(name, value);
+        else shop().preise.remove(name);
+        save("shop.json", shop);
+        return reply(c, value > 0 ? name + " kostet im Shop " + money(value) : name + " aus dem Shop entfernt.");
+    }
+
+    private static String shopCategory(Item item) {
+        if (id(item).endsWith("spawn_egg")) return "eier";
+        return new ItemStack(item).has(DataComponents.FOOD) ? "essen" : "redstone";
+    }
+
+    private static ItemStack icon(Item item, String name, String... lines) {
+        ItemStack s = new ItemStack(item);
+        if (name != null) s.set(DataComponents.CUSTOM_NAME, Component.literal(name));
+        List<Component> lore = new ArrayList<>();
+        for (String line : lines) lore.add(Component.literal(line));
+        s.set(DataComponents.LORE, new ItemLore(lore));
+        return s;
+    }
+
+    private void openShop(ServerPlayer p, String page) {
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Item> offers = new HashMap<>();
+        Map<Integer, String> links = new HashMap<>();
+        if (page.equals("start")) {
+            box.setItem(20, icon(Items.BREAD, "Essen"));
+            links.put(20, "essen");
+            box.setItem(22, icon(Items.REDSTONE, "Redstone"));
+            links.put(22, "redstone");
+            box.setItem(24, icon(Items.VILLAGER_SPAWN_EGG, "Spawn-Eier"));
+            links.put(24, "eier");
+            box.setItem(30, icon(Items.IRON_BARS, "Spawner", "Kommt bald"));
+            box.setItem(32, icon(Items.NETHER_STAR, "Star-Tools", "Kommt bald"));
+        } else {
+            int slot = 0;
+            for (Item item : BuiltInRegistries.ITEM) {
+                Double value = shop().preise.get(id(item));
+                if (value == null || !shopCategory(item).equals(page) || slot >= 45) continue;
+                box.setItem(slot, icon(item, null, "Preis: " + money(value),
+                        "Linksklick: 1x | Rechtsklick: 16x"));
+                offers.put(slot++, item);
+            }
+            box.setItem(49, icon(Items.ARROW, "Zurück"));
+            links.put(49, "start");
+        }
+        p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new ShopMenu(syncId, inv, box, offers, links),
+                Component.literal("Shop")));
+    }
+
+    private class ShopMenu extends ChestMenu {
+        private final Map<Integer, Item> offers;
+        private final Map<Integer, String> links;
+
+        ShopMenu(int syncId, Inventory inv, SimpleContainer box,
+                 Map<Integer, Item> offers, Map<Integer, String> links) {
+            super(MenuType.GENERIC_9x6, syncId, inv, box, 6);
+            this.offers = offers;
+            this.links = links;
+        }
+
+        @Override
+        public void clicked(int slot, int button, ContainerInput input, Player player) {
+            sendAllDataToRemote();
+            if (!(player instanceof ServerPlayer p)) return;
+            if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
+            if (links.containsKey(slot)) {
+                String page = links.get(slot);
+                p.level().getServer().execute(() -> openShop(p, page));
+            } else if (offers.containsKey(slot)) {
+                buy(p, offers.get(slot), button == 1 ? 16 : 1);
+            }
+        }
+
+        @Override
+        public ItemStack quickMoveStack(Player player, int slot) {
+            return ItemStack.EMPTY;
+        }
+    }
+
+    private void buy(ServerPlayer p, Item item, int amount) {
+        Double value = shop().preise.get(id(item));
+        if (value == null) return;
+        if (id(item).endsWith("spawn_egg")) amount = 1;
+        double total = Math.round(value * amount * 100) / 100.0;
+        Konto k = konto(p);
+        if (k.geld < total) {
+            p.sendSystemMessage(Component.literal("Nicht genug Geld: " + money(total) + " benötigt.")
+                    .withStyle(ChatFormatting.RED));
+            return;
+        }
+        k.geld = Math.round((k.geld - total) * 100) / 100.0;
+        save("data.json", daten);
+        for (int i = 0; i < amount; i++) {
+            ItemStack s = new ItemStack(item);
+            p.getInventory().add(s);
+            if (!s.isEmpty()) p.level().addFreshEntity(
+                    new ItemEntity(p.level(), p.getX(), p.getY(), p.getZ(), s));
+        }
+        p.sendSystemMessage(Component.literal("✓ Gekauft: " + amount + "x "
+                + new ItemStack(item).getHoverName().getString() + " für " + money(total))
+                .withStyle(ChatFormatting.GREEN));
     }
 
     // ---------- Geld-Anzeige rechts ----------
