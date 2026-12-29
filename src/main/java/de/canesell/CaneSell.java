@@ -41,6 +41,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.component.ResolvableProfile;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.scores.DisplaySlot;
 import net.minecraft.world.scores.Objective;
@@ -128,27 +129,12 @@ public class CaneSell implements ModInitializer {
                 openPrices(c.getSource().getPlayerOrException(), 0);
                 return 1;
             }));
-            dispatcher.register(Commands.literal("multi").executes(c -> {
-                ServerPlayer p = c.getSource().getPlayerOrException();
-                for (String k : KATEGORIEN) {
-                    long n = konto(p).verkauft.getOrDefault(k, 0L);
-                    msg(p, String.format(Locale.GERMANY, "%s: x%.1f (%,d verkauft)", k, multi(n), n));
-                }
-                return 1;
-            }));
-            dispatcher.register(Commands.literal("sellmulti").executes(c -> {
-                ServerPlayer p = c.getSource().getPlayerOrException();
-                msg(p, "--- Deine Sellmultis ---");
-                for (String k : KATEGORIEN) {
-                    long n = konto(p).verkauft.getOrDefault(k, 0L);
-                    String name = Character.toUpperCase(k.charAt(0)) + k.substring(1).replace("oe", "ö");
-                    String rest = n >= 2_000_000 ? "Maximum erreicht"
-                            : String.format(Locale.GERMANY, "noch %,d bis x%.1f",
-                            100_000 - n % 100_000, multi(n) + 0.1);
-                    msg(p, String.format(Locale.GERMANY, "%s: x%.1f | %s", name, multi(n), rest));
-                }
-                return 1;
-            }));
+            for (String name : List.of("multi", "sellmulti")) {
+                dispatcher.register(Commands.literal(name).executes(c -> {
+                    openMulti(c.getSource().getPlayerOrException());
+                    return 1;
+                }));
+            }
             dispatcher.register(Commands.literal("worth").executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException();
                 ItemStack s = p.getMainHandItem();
@@ -158,14 +144,8 @@ public class CaneSell implements ModInitializer {
                 return 1;
             }));
             dispatcher.register(Commands.literal("baltop").executes(c -> {
-                List<Konto> top = daten.spieler.values().stream()
-                        .sorted(Comparator.comparingDouble((Konto k) -> k.geld).reversed())
-                        .limit(10).toList();
-                c.getSource().sendSystemMessage(Component.literal("--- Baltop ---"));
-                for (int i = 0; i < top.size(); i++) {
-                    c.getSource().sendSystemMessage(Component.literal(
-                            (i + 1) + ". " + top.get(i).name + ": " + money(top.get(i).geld)));
-                }
+                if (c.getSource().getEntity() instanceof ServerPlayer p) openBaltop(p);
+                else for (var e : top()) reply(c, e.getValue().name + ": " + money(e.getValue().geld));
                 return 1;
             }));
             dispatcher.register(Commands.literal("shop").executes(c -> {
@@ -323,9 +303,9 @@ public class CaneSell implements ModInitializer {
         return s.getItem() instanceof BlockItem ? "bloecke" : "sonstiges";
     }
 
-    // Start x1,0, je 100.000 verkaufte Items +0,1, höchstens x3,0
+    // Start x1,0, je 10.000 verkaufte Items +0,1, höchstens x3,0
     private static double multi(long sold) {
-        return 1.0 + Math.min(20, sold / 100_000) / 10.0;
+        return 1.0 + Math.min(20, sold / 10_000) / 10.0;
     }
 
     // ---------- Verkaufen ----------
@@ -1065,6 +1045,69 @@ public class CaneSell implements ModInitializer {
         if (!leaves) return;
         found.remove(start);
         found.keySet().forEach(p.gameMode::destroyBlock);
+    }
+
+    // ---------- Menüs: Sellmulti und Baltop ----------
+
+    private void openMulti(ServerPlayer p) {
+        Item[] icons = {Items.SUGAR_CANE, Items.STONE, Items.REDSTONE, Items.DIAMOND, Items.BONE,
+                Items.BREAD, Items.OAK_LOG, Items.NETHERRACK, Items.END_STONE, Items.CHEST};
+        String[] names = {"Pflanzen", "Blöcke", "Redstone", "Erze & Mineralien", "Mob-Drops", "Essen",
+                "Holz", "Nether", "End", "Sonstiges"};
+        SimpleContainer box = new SimpleContainer(27);
+        for (int i = 0; i < KATEGORIEN.size(); i++) {
+            long n = konto(p).verkauft.getOrDefault(KATEGORIEN.get(i), 0L);
+            String next = n >= 200_000 ? "Maximum erreicht" : String.format(Locale.GERMANY,
+                    "Noch %,d bis x%.1f", 10_000 - n % 10_000, multi(n) + 0.1);
+            // zwei Reihen mit je fünf Kategorien
+            int slot = (i < 5 ? 2 : 15) + i % 5;
+            box.setItem(slot, icon(icons[i], names[i],
+                    String.format(Locale.GERMANY, "Multi: x%.1f", multi(n)),
+                    String.format(Locale.GERMANY, "Verkauft: %,d", n), next));
+        }
+        openInfo(p, box, 3, "Deine Sellmultis");
+    }
+
+    private List<Map.Entry<String, Konto>> top() {
+        return daten.spieler.entrySet().stream()
+                .sorted(Comparator.comparingDouble((Map.Entry<String, Konto> e) -> e.getValue().geld).reversed())
+                .limit(10).toList();
+    }
+
+    private void openBaltop(ServerPlayer p) {
+        SimpleContainer box = new SimpleContainer(27);
+        // Platz 1 bis 3 in der oberen Reihe, 4 bis 10 in der mittleren
+        int[] slots = {4, 3, 5, 10, 11, 12, 13, 14, 15, 16};
+        int i = 0;
+        for (var e : top()) {
+            ItemStack head = icon(Items.PLAYER_HEAD, "#" + (i + 1) + " " + e.getValue().name,
+                    money(e.getValue().geld));
+            head.set(DataComponents.PROFILE, ResolvableProfile.createUnresolved(UUID.fromString(e.getKey())));
+            box.setItem(slots[i++], head);
+        }
+        openInfo(p, box, 3, "Baltop");
+    }
+
+    private void openInfo(ServerPlayer p, SimpleContainer box, int rows, String title) {
+        p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new InfoMenu(syncId, inv, box, rows),
+                Component.literal(title)));
+    }
+
+    // Nur zum Ansehen
+    private class InfoMenu extends ChestMenu {
+        InfoMenu(int syncId, Inventory inv, SimpleContainer box, int rows) {
+            super(MenuType.GENERIC_9x3, syncId, inv, box, rows);
+        }
+
+        @Override
+        public void clicked(int slot, int button, ContainerInput input, Player player) {
+            sendAllDataToRemote();
+        }
+
+        @Override
+        public ItemStack quickMoveStack(Player player, int slot) {
+            return ItemStack.EMPTY;
+        }
     }
 
     // ---------- Geld-Anzeige rechts ----------
