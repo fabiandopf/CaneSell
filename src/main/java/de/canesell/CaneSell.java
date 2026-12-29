@@ -9,12 +9,16 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.numbers.BlankFormat;
 import net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket;
@@ -23,6 +27,7 @@ import net.minecraft.network.protocol.game.ClientboundSetScorePacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.SimpleMenuProvider;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
@@ -34,7 +39,9 @@ import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.scores.DisplaySlot;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.Scoreboard;
@@ -87,6 +94,7 @@ public class CaneSell implements ModInitializer {
         }
 
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
+        initSpawners();
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registry, env) -> {
             dispatcher.register(Commands.literal("sell")
@@ -154,7 +162,7 @@ public class CaneSell implements ModInitializer {
                     }))
                     .then(Commands.literal("reset").executes(c -> {
                         preise = defaults();
-                        save("preise3.json", preise);
+                        save("preise4.json", preise);
                         shop = shopDefaults();
                         save("shop3.json", shop);
                         return reply(c, "Standardpreise wiederhergestellt.");
@@ -173,7 +181,7 @@ public class CaneSell implements ModInitializer {
         if (!exists) return reply(c, "Unbekanntes Item: " + name);
         double value = DoubleArgumentType.getDouble(c, "betrag");
         preise().preise.put(name, value);
-        save("preise3.json", preise);
+        save("preise4.json", preise);
         return reply(c, name + " kostet jetzt " + money(value));
     }
 
@@ -181,7 +189,7 @@ public class CaneSell implements ModInitializer {
 
     private Preise preise() {
         if (preise != null) return preise;
-        Path path = dir.resolve("preise3.json");
+        Path path = dir.resolve("preise4.json");
         try {
             if (Files.exists(path)) {
                 preise = gson.fromJson(Files.readString(path), Preise.class);
@@ -191,7 +199,7 @@ public class CaneSell implements ModInitializer {
             throw new IllegalStateException("preise.json nicht lesbar", e);
         }
         preise = defaults();
-        save("preise3.json", preise);
+        save("preise4.json", preise);
         return preise;
     }
 
@@ -250,6 +258,7 @@ public class CaneSell implements ModInitializer {
         }
         // Alle Verkaufspreise mal 10
         result.preise.replaceAll((name, value) -> value * 10);
+        result.preise.put("name_tag", 50.0);
         return result;
     }
 
@@ -473,7 +482,8 @@ public class CaneSell implements ModInitializer {
 
     private int setShopPrice(CommandContext<CommandSourceStack> c) {
         String name = StringArgumentType.getString(c, "item");
-        if (BuiltInRegistries.ITEM.stream().noneMatch(i -> id(i).equals(name)))
+        boolean spawner = name.startsWith("spawner_") && TYPEN.containsKey(name.substring(8));
+        if (!spawner && BuiltInRegistries.ITEM.stream().noneMatch(i -> id(i).equals(name)))
             return reply(c, "Unbekanntes Item: " + name);
         double value = DoubleArgumentType.getDouble(c, "betrag");
         if (value > 0) shop().preise.put(name, value);
@@ -507,8 +517,18 @@ public class CaneSell implements ModInitializer {
             links.put(22, "redstone");
             box.setItem(24, icon(Items.VILLAGER_SPAWN_EGG, "Spawn-Eier"));
             links.put(24, "eier");
-            box.setItem(30, icon(Items.IRON_BARS, "Spawner", "Kommt bald"));
+            box.setItem(30, icon(Items.SPAWNER, "Spawner"));
+            links.put(30, "spawner");
             box.setItem(32, icon(Items.NETHER_STAR, "Star-Tools", "Kommt bald"));
+        } else if (page.equals("spawner")) {
+            int slot = 10;
+            for (var e : TYPEN.entrySet()) {
+                box.setItem(slot, icon(e.getValue().icon(), e.getValue().name() + "-Spawner",
+                        "Preis: " + money(spawnerPrice(e.getKey())), "Klick: 1x kaufen"));
+                links.put(slot++, "buy:" + e.getKey());
+            }
+            box.setItem(49, icon(Items.ARROW, "Zurück"));
+            links.put(49, "start");
         } else {
             int slot = 0;
             for (Item item : BuiltInRegistries.ITEM) {
@@ -543,7 +563,8 @@ public class CaneSell implements ModInitializer {
             if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
             if (links.containsKey(slot)) {
                 String page = links.get(slot);
-                p.level().getServer().execute(() -> openShop(p, page));
+                if (page.startsWith("buy:")) buySpawner(p, page.substring(4));
+                else p.level().getServer().execute(() -> openShop(p, page));
             } else if (offers.containsKey(slot)) {
                 buy(p, offers.get(slot), button == 1 ? 16 : 1);
             }
@@ -579,10 +600,239 @@ public class CaneSell implements ModInitializer {
                 .withStyle(ChatFormatting.GREEN));
     }
 
+    // ---------- Spawner ----------
+
+    record Typ(String name, Item icon, List<Item> drops) {}
+
+    static class Spawner {
+        String typ;
+        String owner;
+        String welt;
+        long pos;
+        long zeit;
+        int xp;
+        Map<String, Integer> lager = new TreeMap<>();
+    }
+
+    static class SpawnerDaten {
+        Map<String, Spawner> liste = new HashMap<>();
+    }
+
+    private static final int INTERVALL = 600; // 30 Sekunden
+    private static final int MAX_LAGER = 10_000;
+    private static final Map<String, Typ> TYPEN = new LinkedHashMap<>();
+    static {
+        TYPEN.put("skeleton", new Typ("Skelett", Items.BONE, List.of(Items.BONE, Items.ARROW)));
+        TYPEN.put("cow", new Typ("Kuh", Items.LEATHER, List.of(Items.LEATHER, Items.BEEF)));
+        TYPEN.put("spider", new Typ("Spinnen", Items.STRING, List.of(Items.STRING, Items.SPIDER_EYE)));
+        TYPEN.put("creeper", new Typ("Creeper", Items.GUNPOWDER, List.of(Items.GUNPOWDER)));
+        TYPEN.put("blaze", new Typ("Blaze", Items.BLAZE_ROD, List.of(Items.BLAZE_ROD)));
+        TYPEN.put("iron_golem", new Typ("Eisengolem", Items.IRON_INGOT, List.of(Items.IRON_INGOT, Items.POPPY)));
+        TYPEN.put("zombified_piglin", new Typ("Gold", Items.GOLD_INGOT,
+                List.of(Items.GOLD_INGOT, Items.ROTTEN_FLESH)));
+    }
+
+    private SpawnerDaten spawner;
+    private final Random random = new Random();
+
+    private void initSpawners() {
+        try {
+            Path path = dir.resolve("spawner.json");
+            spawner = Files.exists(path) ? gson.fromJson(Files.readString(path), SpawnerDaten.class)
+                    : new SpawnerDaten();
+        } catch (IOException e) {
+            throw new IllegalStateException("spawner.json nicht lesbar", e);
+        }
+
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+            if (!(player instanceof ServerPlayer p) || p.isSpectator()) return InteractionResult.PASS;
+            Spawner clicked = spawner.liste.get(key(p, hit.getBlockPos()));
+            if (clicked != null) {
+                if (!clicked.owner.equals(p.getStringUUID())) msg(p, "Das ist nicht dein Spawner.");
+                else openSpawner(p, clicked);
+                return InteractionResult.SUCCESS;
+            }
+            ItemStack held = p.getItemInHand(hand);
+            CustomData custom = held.get(DataComponents.CUSTOM_DATA);
+            if (custom == null) return InteractionResult.PASS;
+            String typ = custom.copyTag().getStringOr("canesell_spawner", "");
+            if (!TYPEN.containsKey(typ)) return InteractionResult.PASS;
+            BlockPos pos = hit.getBlockPos().relative(hit.getDirection());
+            if (!p.mayUseItemAt(pos, hit.getDirection(), held) || !p.level().getBlockState(pos).canBeReplaced()
+                    || pos.equals(p.blockPosition()) || pos.equals(p.blockPosition().above())) {
+                return InteractionResult.FAIL;
+            }
+            p.level().setBlockAndUpdate(pos, Blocks.SPAWNER.defaultBlockState());
+            Spawner s = new Spawner();
+            s.typ = typ;
+            s.owner = p.getStringUUID();
+            s.welt = p.level().dimension().toString();
+            s.pos = pos.asLong();
+            s.zeit = now(p);
+            spawner.liste.put(key(p, pos), s);
+            held.shrink(1);
+            save("spawner.json", spawner);
+            return InteractionResult.SUCCESS;
+        });
+
+        // Abbauen: nur der Besitzer, er bekommt Spawner, Drops und XP zurück
+        PlayerBlockBreakEvents.BEFORE.register((world, player, pos, state, entity) -> {
+            if (!(player instanceof ServerPlayer p)) return true;
+            String key = key(p, pos);
+            Spawner s = spawner.liste.get(key);
+            if (s == null) return true;
+            if (!s.owner.equals(p.getStringUUID())) {
+                msg(p, "Das ist nicht dein Spawner.");
+                return false;
+            }
+            produce(p, s);
+            spawner.liste.remove(key);
+            p.level().setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
+            give(p, spawnerItem(s.typ));
+            for (var e : s.lager.entrySet()) {
+                Item item = dropItem(s, e.getKey());
+                for (int left = e.getValue(); item != null && left > 0; left -= 64) {
+                    give(p, new ItemStack(item, Math.min(64, left)));
+                }
+            }
+            p.giveExperienceLevels(s.xp);
+            save("spawner.json", spawner);
+            return false;
+        });
+    }
+
+    private static String key(ServerPlayer p, BlockPos pos) {
+        return p.level().dimension().toString() + "|" + pos.asLong();
+    }
+
+    private static long now(ServerPlayer p) {
+        return p.level().getServer().overworld().getGameTime();
+    }
+
+    private static Item dropItem(Spawner s, String name) {
+        for (Item item : TYPEN.get(s.typ).drops()) {
+            if (id(item).equals(name)) return item;
+        }
+        return null;
+    }
+
+    // Rechnet nach, was seit dem letzten Mal entstanden ist (1 Drop = 1 Level)
+    private void produce(ServerPlayer p, Spawner s) {
+        long due = (now(p) - s.zeit) / INTERVALL;
+        if (due <= 0) return;
+        s.zeit += due * INTERVALL;
+        int stored = s.lager.values().stream().mapToInt(Integer::intValue).sum();
+        List<Item> drops = TYPEN.get(s.typ).drops();
+        for (long i = 0; i < Math.min(due, MAX_LAGER - stored); i++) {
+            s.lager.merge(id(drops.get(random.nextInt(drops.size()))), 1, Integer::sum);
+            s.xp++;
+        }
+        save("spawner.json", spawner);
+    }
+
+    private static ItemStack spawnerItem(String typ) {
+        ItemStack s = new ItemStack(Items.SPAWNER);
+        CompoundTag tag = new CompoundTag();
+        tag.putString("canesell_spawner", typ);
+        s.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        s.set(DataComponents.CUSTOM_NAME, Component.literal(TYPEN.get(typ).name() + "-Spawner"));
+        return s;
+    }
+
+    private static void give(ServerPlayer p, ItemStack s) {
+        p.getInventory().add(s);
+        if (!s.isEmpty()) p.level().addFreshEntity(
+                new ItemEntity(p.level(), p.getX(), p.getY(), p.getZ(), s));
+    }
+
+    private double spawnerPrice(String typ) {
+        return shop().preise.getOrDefault("spawner_" + typ, 1_000_000.0);
+    }
+
+    private void buySpawner(ServerPlayer p, String typ) {
+        double value = spawnerPrice(typ);
+        Konto k = konto(p);
+        if (k.geld < value) {
+            p.sendSystemMessage(Component.literal("Nicht genug Geld: " + money(value) + " benötigt.")
+                    .withStyle(ChatFormatting.RED));
+            return;
+        }
+        k.geld = Math.round((k.geld - value) * 100) / 100.0;
+        save("data.json", daten);
+        give(p, spawnerItem(typ));
+        p.sendSystemMessage(Component.literal("✓ Gekauft: " + TYPEN.get(typ).name() + "-Spawner für "
+                + money(value)).withStyle(ChatFormatting.GREEN));
+    }
+
+    private void openSpawner(ServerPlayer p, Spawner s) {
+        produce(p, s);
+        SimpleContainer box = new SimpleContainer(27);
+        int slot = 0;
+        for (Item item : TYPEN.get(s.typ).drops()) {
+            int n = s.lager.getOrDefault(id(item), 0);
+            if (n > 0) box.setItem(slot++, icon(item, null, "Im Speicher: " + n));
+        }
+        box.setItem(21, icon(Items.CHEST, "Items einsammeln"));
+        box.setItem(23, icon(Items.EXPERIENCE_BOTTLE, "XP einsammeln", s.xp + " Level"));
+        p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SpawnerMenu(syncId, inv, box, s),
+                Component.literal(TYPEN.get(s.typ).name() + "-Spawner")));
+    }
+
+    private class SpawnerMenu extends ChestMenu {
+        private final Spawner s;
+
+        SpawnerMenu(int syncId, Inventory inv, SimpleContainer box, Spawner s) {
+            super(MenuType.GENERIC_9x3, syncId, inv, box, 3);
+            this.s = s;
+        }
+
+        @Override
+        public void clicked(int slot, int button, ContainerInput input, Player player) {
+            sendAllDataToRemote();
+            if (!(player instanceof ServerPlayer p) || (slot != 21 && slot != 23)) return;
+            if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
+            // Spawner könnte inzwischen abgebaut sein
+            if (spawner.liste.get(s.welt + "|" + s.pos) != s) return;
+            if (slot == 23) {
+                p.giveExperienceLevels(s.xp);
+                s.xp = 0;
+            } else {
+                for (Item item : TYPEN.get(s.typ).drops()) {
+                    int left = s.lager.getOrDefault(id(item), 0);
+                    while (left > 0) {
+                        int n = Math.min(64, left);
+                        ItemStack stack = new ItemStack(item, n);
+                        p.getInventory().add(stack);
+                        left -= n - stack.getCount();
+                        if (!stack.isEmpty()) break; // Inventar voll, Rest bleibt
+                    }
+                    if (left > 0) s.lager.put(id(item), left);
+                    else s.lager.remove(id(item));
+                }
+            }
+            save("spawner.json", spawner);
+            p.level().getServer().execute(() -> openSpawner(p, s));
+        }
+
+        @Override
+        public ItemStack quickMoveStack(Player player, int slot) {
+            return ItemStack.EMPTY;
+        }
+    }
+
     // ---------- Geld-Anzeige rechts ----------
 
     private void tick(MinecraftServer server) {
         if (++ticks % 20 != 0) return;
+        for (var level : server.getAllLevels()) {
+            for (Spawner s : spawner.liste.values()) {
+                BlockPos pos = BlockPos.of(s.pos);
+                if (s.welt.equals(level.dimension().toString()) && level.isLoaded(pos)
+                        && !level.getBlockState(pos).is(Blocks.SPAWNER)) {
+                    level.setBlockAndUpdate(pos, Blocks.SPAWNER.defaultBlockState());
+                }
+            }
+        }
         Objective o = new Objective(new Scoreboard(), "canesell", ObjectiveCriteria.DUMMY,
                 Component.literal("CaneSell").withStyle(ChatFormatting.GREEN),
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
