@@ -197,7 +197,7 @@ public class CaneSell implements ModInitializer {
                         preise = defaults();
                         save("preise4.json", preise);
                         shop = shopDefaults();
-                        save("shop3.json", shop);
+                        save("shop4.json", shop);
                         return reply(c, "Default prices restored.");
                     })));
         });
@@ -447,8 +447,13 @@ public class CaneSell implements ModInitializer {
         box.setItem(45, button("Back"));
         box.setItem(53, button("Next"));
         frame(box);
+        if (p.containerMenu instanceof PriceMenu open) {
+            refill(open.getContainer(), box);
+            open.page = current;
+            return;
+        }
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new PriceMenu(syncId, inv, box, current),
-                title("Prices " + (current + 1) + "/" + pages)));
+                title("Sell Prices")));
     }
 
     private static ItemStack button(String name) {
@@ -458,7 +463,7 @@ public class CaneSell implements ModInitializer {
     }
 
     private class PriceMenu extends ChestMenu {
-        private final int page;
+        private int page;
 
         PriceMenu(int syncId, Inventory inv, SimpleContainer box, int page) {
             super(MenuType.GENERIC_9x6, syncId, inv, box, 6);
@@ -485,7 +490,7 @@ public class CaneSell implements ModInitializer {
 
     private Preise shop() {
         if (shop != null) return shop;
-        Path path = dir.resolve("shop3.json");
+        Path path = dir.resolve("shop4.json");
         try {
             if (Files.exists(path)) {
                 shop = gson.fromJson(Files.readString(path), Preise.class);
@@ -495,7 +500,7 @@ public class CaneSell implements ModInitializer {
             throw new IllegalStateException("shop.json nicht lesbar", e);
         }
         shop = shopDefaults();
-        save("shop3.json", shop);
+        save("shop4.json", shop);
         return shop;
     }
 
@@ -504,7 +509,12 @@ public class CaneSell implements ModInitializer {
         String liste = "bread=10 cooked_beef=20 baked_potato=10 golden_carrot=50 golden_apple=500 "
                 + "cooked_chicken=15 cooked_porkchop=20 redstone=5 redstone_torch=10 repeater=25 "
                 + "comparator=50 piston=40 sticky_piston=60 hopper=150 observer=50 dispenser=50 "
-                + "dropper=30 lever=5 redstone_lamp=40 villager_spawn_egg=2000000";
+                + "dropper=30 lever=5 redstone_lamp=40 villager_spawn_egg=2000000 "
+                + "rail=20 powered_rail=80 detector_rail=50 activator_rail=50 minecart=60 chest_minecart=80 "
+                + "hopper_minecart=220 furnace_minecart=80 tnt_minecart=150 tnt=80 slime_ball=30 "
+                + "slime_block=270 honey_block=100 target=40 daylight_detector=60 tripwire_hook=25 "
+                + "note_block=30 stone_button=20 stone_pressure_plate=20 iron_door=80 iron_trapdoor=60 "
+                + "crafter=200 trapped_chest=50";
         for (String e : liste.split(" ")) {
             String[] kv = e.split("=");
             result.preise.put(kv[0], Double.parseDouble(kv[1]));
@@ -523,8 +533,13 @@ public class CaneSell implements ModInitializer {
         double value = DoubleArgumentType.getDouble(c, "amount");
         if (value > 0) shop().preise.put(name, value);
         else shop().preise.remove(name);
-        save("shop3.json", shop);
+        save("shop4.json", shop);
         return reply(c, value > 0 ? name + " costs in the shop: " + money(value) : name + " removed from the shop.");
+    }
+
+    private Double buyPrice(Item item) {
+        Double value = shop().preise.get(id(item));
+        return value == null ? null : Math.max(value, price(item) * 4);
     }
 
     private static String shopCategory(Item item) {
@@ -577,7 +592,7 @@ public class CaneSell implements ModInitializer {
         } else {
             int slot = 0;
             for (Item item : BuiltInRegistries.ITEM) {
-                Double value = shop().preise.get(id(item));
+                Double value = buyPrice(item);
                 if (value == null || !shopCategory(item).equals(page) || slot >= 45) continue;
                 box.setItem(slot, icon(item, null, "Price: " + money(value),
                         "Left click: 1x | Right click: 16x"));
@@ -587,13 +602,19 @@ public class CaneSell implements ModInitializer {
             links.put(49, "start");
         }
         frame(box);
+        if (p.containerMenu instanceof ShopMenu open) {
+            refill(open.getContainer(), box);
+            open.offers = offers;
+            open.links = links;
+            return;
+        }
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new ShopMenu(syncId, inv, box, offers, links),
                 title("Shop")));
     }
 
     private class ShopMenu extends ChestMenu {
-        private final Map<Integer, Item> offers;
-        private final Map<Integer, String> links;
+        private Map<Integer, Item> offers;
+        private Map<Integer, String> links;
 
         ShopMenu(int syncId, Inventory inv, SimpleContainer box,
                  Map<Integer, Item> offers, Map<Integer, String> links) {
@@ -625,7 +646,7 @@ public class CaneSell implements ModInitializer {
                 });
             } else if (offers.containsKey(slot)) {
                 Item item = offers.get(slot);
-                Double value = shop().preise.get(id(item));
+                Double value = buyPrice(item);
                 if (value == null) return;
                 int amount = button == 1 && !id(item).endsWith("spawn_egg") ? 16 : 1;
                 String name = amount + "x " + new ItemStack(item).getHoverName().getString();
@@ -641,7 +662,7 @@ public class CaneSell implements ModInitializer {
     }
 
     private void buy(ServerPlayer p, Item item, int amount) {
-        Double value = shop().preise.get(id(item));
+        Double value = buyPrice(item);
         if (value == null) return;
         if (id(item).endsWith("spawn_egg")) amount = 1;
         double total = Math.round(value * amount * 100) / 100.0;
@@ -1170,13 +1191,18 @@ public class CaneSell implements ModInitializer {
     private void openInfo(ServerPlayer p, SimpleContainer box, String title, Map<Integer, Runnable> clicks) {
         int rows = box.getContainerSize() / 9;
         frame(box);
+        if (p.containerMenu instanceof InfoMenu open && open.getContainer().getContainerSize() == box.getContainerSize()) {
+            refill(open.getContainer(), box);
+            open.clicks = clicks;
+            return;
+        }
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new InfoMenu(syncId, inv, box, rows, clicks),
                 title(title)));
     }
 
     // Nichts kann herausgenommen werden, nur Knöpfe reagieren
     private class InfoMenu extends ChestMenu {
-        private final Map<Integer, Runnable> clicks;
+        private Map<Integer, Runnable> clicks;
         private boolean used;
 
         InfoMenu(int syncId, Inventory inv, SimpleContainer box, int rows, Map<Integer, Runnable> clicks) {
@@ -1190,7 +1216,11 @@ public class CaneSell implements ModInitializer {
             if (used || !(player instanceof ServerPlayer p) || !clicks.containsKey(slot)) return;
             if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
             used = true; // jeder Knopf zählt nur einmal, keine Doppelkäufe
-            p.level().getServer().execute(clicks.get(slot));
+            Runnable action = clicks.get(slot);
+            p.level().getServer().execute(() -> {
+                action.run();
+                used = false;
+            });
         }
 
         @Override
@@ -1328,16 +1358,16 @@ public class CaneSell implements ModInitializer {
         };
     }
 
-    // page -1 = Seite mit dem nächsten Tag
+    // Eine Woche pro Seite, page -1 = Woche mit dem nächsten Tag
     private void openDaily(ServerPlayer p, int page) {
         Konto k = konto(p);
         int done = k.streak % 365;
         boolean ready = System.currentTimeMillis() - k.daily >= 24L * 60 * 60 * 1000;
-        int current = page < 0 ? done / 45 : page;
-        SimpleContainer box = new SimpleContainer(54);
+        int week = page < 0 ? done / 7 : page;
+        SimpleContainer box = new SimpleContainer(27);
         Map<Integer, Runnable> clicks = new HashMap<>();
-        for (int i = 0; i < 45 && current * 45 + i < 365; i++) {
-            int d = current * 45 + i + 1;
+        for (int i = 0; i < 7 && week * 7 + i < 365; i++) {
+            int d = week * 7 + i + 1;
             Vorschau v = preview(d);
             boolean today = d == done + 1;
             String status = d <= done ? "Claimed" : today ? (ready ? "Click to claim!" : "Next reward, come back later")
@@ -1345,22 +1375,23 @@ public class CaneSell implements ModInitializer {
             ItemStack s = icon(v.icon(), "Day " + d, v.text(), status);
             if (today && ready) {
                 s.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
-                clicks.put(i, () -> {
+                clicks.put(10 + i, () -> {
                     claim(p);
-                    openDaily(p, current);
+                    openDaily(p, week);
                 });
             }
-            box.setItem(i, s);
+            box.setItem(10 + i, s);
         }
-        if (current > 0) {
-            box.setItem(45, icon(Items.ARROW, "Back"));
-            clicks.put(45, () -> openDaily(p, current - 1));
+        box.setItem(4, icon(Items.CHEST, "Week " + (week + 1) + " of 53"));
+        if (week > 0) {
+            box.setItem(18, icon(Items.ARROW, "Back"));
+            clicks.put(18, () -> openDaily(p, week - 1));
         }
-        if (current < 8) {
-            box.setItem(53, icon(Items.ARROW, "Next"));
-            clicks.put(53, () -> openDaily(p, current + 1));
+        if (week < 52) {
+            box.setItem(26, icon(Items.ARROW, "Next"));
+            clicks.put(26, () -> openDaily(p, week + 1));
         }
-        openInfo(p, box, "Daily Rewards " + (current + 1) + "/9", clicks);
+        openInfo(p, box, "Daily Rewards", clicks);
     }
 
     // ---------- Updates ----------
@@ -1379,7 +1410,9 @@ public class CaneSell implements ModInitializer {
             new Update("New Design", Items.EMERALD_BLOCK, List.of("Green menus", "Prices below item names",
                     "Guide book with 10K $ bonus")),
             new Update("Rewards", Items.NETHER_STAR, List.of("/pay", "/daily with 365 days",
-                    "Weekly jackpot", "/updates")));
+                    "Weekly jackpot", "/updates")),
+            new Update("More Redstone", Items.REDSTONE, List.of("Rails and minecarts", "Slime, TNT and more",
+                    "Daily rewards by week")));
 
     private void openUpdates(ServerPlayer p) {
         SimpleContainer box = new SimpleContainer(27);
@@ -1495,6 +1528,10 @@ public class CaneSell implements ModInitializer {
     }
 
     // ---------- Grünes Design ----------
+
+    private static void refill(Container target, SimpleContainer source) {
+        for (int i = 0; i < source.getContainerSize(); i++) target.setItem(i, source.getItem(i));
+    }
 
     private static Component title(String text) {
         return Component.literal(text).withStyle(ChatFormatting.DARK_GREEN, ChatFormatting.BOLD);
