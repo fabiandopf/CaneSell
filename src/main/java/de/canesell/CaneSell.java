@@ -21,7 +21,6 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.numbers.BlankFormat;
-import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetScorePacket;
@@ -366,7 +365,7 @@ public class CaneSell implements ModInitializer {
     // Verzauberte, umbenannte oder gefüllte Items werden nicht verkauft.
     private boolean sellable(ItemStack s) {
         return !s.isEmpty()
-                && ItemStack.isSameItemSameComponents(s, new ItemStack(s.getItem()))
+                && ItemStack.isSameItemSameComponents(clean(s), new ItemStack(s.getItem()))
                 && price(s.getItem()) > 0;
     }
 
@@ -423,8 +422,9 @@ public class CaneSell implements ModInitializer {
         }
         box.setItem(45, button("Zurück"));
         box.setItem(53, button("Weiter"));
+        frame(box);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new PriceMenu(syncId, inv, box, current),
-                Component.literal("Preise " + (current + 1) + "/" + pages)));
+                title("Preise " + (current + 1) + "/" + pages)));
     }
 
     private static ItemStack button(String name) {
@@ -510,7 +510,7 @@ public class CaneSell implements ModInitializer {
 
     private static ItemStack icon(Item item, String name, String... lines) {
         ItemStack s = new ItemStack(item);
-        if (name != null) s.set(DataComponents.CUSTOM_NAME, Component.literal(name));
+        if (name != null) s.set(DataComponents.CUSTOM_NAME, Component.literal(name).withStyle(ChatFormatting.GREEN));
         List<Component> lore = new ArrayList<>();
         for (String line : lines) lore.add(Component.literal(line));
         s.set(DataComponents.LORE, new ItemLore(lore));
@@ -562,8 +562,9 @@ public class CaneSell implements ModInitializer {
             box.setItem(49, icon(Items.ARROW, "Zurück"));
             links.put(49, "start");
         }
+        frame(box);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new ShopMenu(syncId, inv, box, offers, links),
-                Component.literal("Shop")));
+                title("Shop")));
     }
 
     private class ShopMenu extends ChestMenu {
@@ -815,8 +816,9 @@ public class CaneSell implements ModInitializer {
         }
         box.setItem(21, icon(Items.CHEST, "Items einsammeln"));
         box.setItem(23, icon(Items.EXPERIENCE_BOTTLE, "XP einsammeln", s.xp + " Level"));
+        frame(box);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SpawnerMenu(syncId, inv, box, s),
-                Component.literal(TYPEN.get(s.typ).name() + "-Spawner")));
+                title(TYPEN.get(s.typ).name() + "-Spawner")));
     }
 
     private class SpawnerMenu extends ChestMenu {
@@ -1137,8 +1139,9 @@ public class CaneSell implements ModInitializer {
 
     private void openInfo(ServerPlayer p, SimpleContainer box, String title, Map<Integer, Runnable> clicks) {
         int rows = box.getContainerSize() / 9;
+        frame(box);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new InfoMenu(syncId, inv, box, rows, clicks),
-                Component.literal(title)));
+                title(title)));
     }
 
     // Nichts kann herausgenommen werden, nur Knöpfe reagieren
@@ -1166,18 +1169,74 @@ public class CaneSell implements ModInitializer {
         }
     }
 
+    // ---------- Preis unter dem Item-Namen ----------
+
+    private static boolean labeled(ItemStack s) {
+        ItemLore lore = s.get(DataComponents.LORE);
+        return lore != null && lore.lines().size() == 1 && lore.lines().get(0).getString().startsWith("Wert: ");
+    }
+
+    // Kopie ohne die eigene Preiszeile
+    private static ItemStack clean(ItemStack s) {
+        if (!labeled(s)) return s;
+        ItemStack copy = s.copy();
+        copy.set(DataComponents.LORE, ItemLore.EMPTY);
+        return copy;
+    }
+
+    private void labelItems(ServerPlayer p) {
+        Inventory inv = p.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = inv.getItem(i);
+            if (s.isEmpty()) continue;
+            if (!sellable(s)) {
+                if (labeled(s) && price(s.getItem()) <= 0) s.set(DataComponents.LORE, ItemLore.EMPTY);
+                continue;
+            }
+            // Nur der Stückpreis, damit gleiche Items stapelbar bleiben
+            ItemLore lore = new ItemLore(List.of(Component.literal("Wert: " + money(price(s.getItem()))
+                    + " pro Stück").withStyle(ChatFormatting.GREEN)));
+            if (lore.equals(s.get(DataComponents.LORE))) continue;
+            s.set(DataComponents.LORE, lore);
+            // Frisch aufgesammelte Items auf vorhandene Stapel legen
+            for (int j = 0; j < 36 && !s.isEmpty(); j++) {
+                ItemStack other = inv.getItem(j);
+                if (j == i || !ItemStack.isSameItemSameComponents(s, other)) continue;
+                int move = Math.min(s.getCount(), other.getMaxStackSize() - other.getCount());
+                if (move > 0) {
+                    other.grow(move);
+                    s.shrink(move);
+                }
+            }
+        }
+    }
+
+    // ---------- Grünes Design ----------
+
+    private static Component title(String text) {
+        return Component.literal(text).withStyle(ChatFormatting.DARK_GREEN, ChatFormatting.BOLD);
+    }
+
+    private static void frame(SimpleContainer box) {
+        Item pane = BuiltInRegistries.ITEM.stream()
+                .filter(i -> id(i).equals("green_stained_glass_pane")).findFirst().orElse(Items.AIR);
+        for (int i = 0; i < box.getContainerSize(); i++) {
+            if (!box.getItem(i).isEmpty()) continue;
+            ItemStack s = new ItemStack(pane);
+            s.set(DataComponents.CUSTOM_NAME, Component.literal(" "));
+            box.setItem(i, s);
+        }
+    }
+
     // ---------- Geld-Anzeige rechts ----------
 
     private void tick(MinecraftServer server) {
-        if (++ticks % 20 != 0) return;
+        if (++ticks % 5 == 0) {
+            for (ServerPlayer p : server.getPlayerList().getPlayers()) labelItems(p);
+        }
+        if (ticks % 20 != 0) return;
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             updateTools(p);
-            ItemStack held = p.getMainHandItem();
-            if (sellable(held)) {
-                p.connection.send(new ClientboundSetActionBarTextPacket(Component.literal(
-                        "Stück: " + money(price(held.getItem()))
-                                + " | Stapel: " + money(price(held.getItem()) * held.getCount()))));
-            }
         }
         for (var level : server.getAllLevels()) {
             for (Spawner s : spawner.liste.values()) {
