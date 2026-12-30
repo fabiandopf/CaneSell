@@ -21,6 +21,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.numbers.BlankFormat;
+import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetScorePacket;
@@ -583,11 +584,28 @@ public class CaneSell implements ModInitializer {
             if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
             if (links.containsKey(slot)) {
                 String page = links.get(slot);
-                if (page.startsWith("tool:")) buyTool(p, page.substring(5));
-                else if (page.startsWith("buy:")) buySpawner(p, page.substring(4));
-                else p.level().getServer().execute(() -> openShop(p, page));
+                p.level().getServer().execute(() -> {
+                    if (page.startsWith("tool:")) {
+                        String type = page.substring(5);
+                        Tool t = TOOLS.get(type);
+                        confirm(p, t.item(), t.name(), toolPrice(type), "tools", () -> buyTool(p, type));
+                    } else if (page.startsWith("buy:")) {
+                        String type = page.substring(4);
+                        Typ t = TYPEN.get(type);
+                        confirm(p, t.icon(), t.name() + "-Spawner", spawnerPrice(type), "spawner",
+                                () -> buySpawner(p, type));
+                    } else {
+                        openShop(p, page);
+                    }
+                });
             } else if (offers.containsKey(slot)) {
-                buy(p, offers.get(slot), button == 1 ? 16 : 1);
+                Item item = offers.get(slot);
+                Double value = shop().preise.get(id(item));
+                if (value == null) return;
+                int amount = button == 1 && !id(item).endsWith("spawn_egg") ? 16 : 1;
+                String name = amount + "x " + new ItemStack(item).getHoverName().getString();
+                p.level().getServer().execute(() -> confirm(p, item, name, value * amount,
+                        shopCategory(item), () -> buy(p, item, amount)));
             }
         }
 
@@ -1049,23 +1067,34 @@ public class CaneSell implements ModInitializer {
 
     // ---------- Menüs: Sellmulti und Baltop ----------
 
+    private static final String[] NAMEN = {"Pflanzen", "Blöcke", "Redstone", "Erze & Mineralien",
+            "Mob-Drops", "Essen", "Holz", "Nether", "End", "Sonstiges"};
+    private static final Item[] SYMBOLE = {Items.SUGAR_CANE, Items.STONE, Items.REDSTONE, Items.DIAMOND,
+            Items.BONE, Items.BREAD, Items.OAK_LOG, Items.NETHERRACK, Items.END_STONE, Items.CHEST};
+
+    // Zwei mittige Reihen mit je fünf Kategorien
     private void openMulti(ServerPlayer p) {
-        Item[] icons = {Items.SUGAR_CANE, Items.STONE, Items.REDSTONE, Items.DIAMOND, Items.BONE,
-                Items.BREAD, Items.OAK_LOG, Items.NETHERRACK, Items.END_STONE, Items.CHEST};
-        String[] names = {"Pflanzen", "Blöcke", "Redstone", "Erze & Mineralien", "Mob-Drops", "Essen",
-                "Holz", "Nether", "End", "Sonstiges"};
         SimpleContainer box = new SimpleContainer(27);
+        Map<Integer, Runnable> clicks = new HashMap<>();
         for (int i = 0; i < KATEGORIEN.size(); i++) {
-            long n = konto(p).verkauft.getOrDefault(KATEGORIEN.get(i), 0L);
-            String next = n >= 200_000 ? "Maximum erreicht" : String.format(Locale.GERMANY,
-                    "Noch %,d bis x%.1f", 10_000 - n % 10_000, multi(n) + 0.1);
-            // zwei Reihen mit je fünf Kategorien
-            int slot = (i < 5 ? 2 : 15) + i % 5;
-            box.setItem(slot, icon(icons[i], names[i],
-                    String.format(Locale.GERMANY, "Multi: x%.1f", multi(n)),
-                    String.format(Locale.GERMANY, "Verkauft: %,d", n), next));
+            int slot = (i < 5 ? 2 : 11) + i % 5;
+            int index = i;
+            box.setItem(slot, icon(SYMBOLE[i], NAMEN[i], "Klick für Details"));
+            clicks.put(slot, () -> openDetail(p, index));
         }
-        openInfo(p, box, 3, "Deine Sellmultis");
+        openInfo(p, box, "Deine Sellmultis", clicks);
+    }
+
+    private void openDetail(ServerPlayer p, int i) {
+        long n = konto(p).verkauft.getOrDefault(KATEGORIEN.get(i), 0L);
+        String next = n >= 200_000 ? "Maximum erreicht"
+                : String.format(Locale.GERMANY, "Noch %,d bis x%.1f", 10_000 - n % 10_000, multi(n) + 0.1);
+        SimpleContainer box = new SimpleContainer(27);
+        box.setItem(11, icon(Items.EMERALD, String.format(Locale.GERMANY, "Multi: x%.1f", multi(n))));
+        box.setItem(13, icon(SYMBOLE[i], String.format(Locale.GERMANY, "Verkauft: %,d", n)));
+        box.setItem(15, icon(Items.EXPERIENCE_BOTTLE, next));
+        box.setItem(22, icon(Items.ARROW, "Zurück"));
+        openInfo(p, box, NAMEN[i], Map.of(22, () -> openMulti(p)));
     }
 
     private List<Map.Entry<String, Konto>> top() {
@@ -1075,33 +1104,60 @@ public class CaneSell implements ModInitializer {
     }
 
     private void openBaltop(ServerPlayer p) {
-        SimpleContainer box = new SimpleContainer(27);
-        // Platz 1 bis 3 in der oberen Reihe, 4 bis 10 in der mittleren
-        int[] slots = {4, 3, 5, 10, 11, 12, 13, 14, 15, 16};
-        int i = 0;
-        for (var e : top()) {
-            ItemStack head = icon(Items.PLAYER_HEAD, "#" + (i + 1) + " " + e.getValue().name,
-                    money(e.getValue().geld));
-            head.set(DataComponents.PROFILE, ResolvableProfile.createUnresolved(UUID.fromString(e.getKey())));
-            box.setItem(slots[i++], head);
-        }
-        openInfo(p, box, 3, "Baltop");
+        openBaltop(p, 0);
     }
 
-    private void openInfo(ServerPlayer p, SimpleContainer box, int rows, String title) {
-        p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new InfoMenu(syncId, inv, box, rows),
+    // Eine Spalte in der Mitte, Platz 1 oben, fünf Plätze pro Seite
+    private void openBaltop(ServerPlayer p, int page) {
+        SimpleContainer box = new SimpleContainer(54);
+        List<Map.Entry<String, Konto>> list = top();
+        for (int row = 0; row < 5 && page * 5 + row < list.size(); row++) {
+            var e = list.get(page * 5 + row);
+            ItemStack head = icon(Items.PLAYER_HEAD, "#" + (page * 5 + row + 1) + " " + e.getValue().name,
+                    money(e.getValue().geld));
+            head.set(DataComponents.PROFILE, ResolvableProfile.createUnresolved(UUID.fromString(e.getKey())));
+            box.setItem(row * 9 + 4, head);
+        }
+        box.setItem(49, icon(Items.ARROW, page == 0 ? "Platz 6 bis 10" : "Platz 1 bis 5"));
+        openInfo(p, box, "Baltop", Map.of(49, () -> openBaltop(p, 1 - page)));
+    }
+
+    private void confirm(ServerPlayer p, Item item, String name, double value, String page, Runnable purchase) {
+        SimpleContainer box = new SimpleContainer(27);
+        box.setItem(11, icon(Items.EMERALD_BLOCK, "Bestätigen"));
+        box.setItem(13, icon(item, name, "Preis: " + money(value)));
+        box.setItem(15, icon(Items.REDSTONE_BLOCK, "Abbrechen"));
+        openInfo(p, box, "Wirklich kaufen?", Map.of(
+                11, () -> {
+                    purchase.run();
+                    openShop(p, page);
+                },
+                15, () -> openShop(p, page)));
+    }
+
+    private void openInfo(ServerPlayer p, SimpleContainer box, String title, Map<Integer, Runnable> clicks) {
+        int rows = box.getContainerSize() / 9;
+        p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new InfoMenu(syncId, inv, box, rows, clicks),
                 Component.literal(title)));
     }
 
-    // Nur zum Ansehen
+    // Nichts kann herausgenommen werden, nur Knöpfe reagieren
     private class InfoMenu extends ChestMenu {
-        InfoMenu(int syncId, Inventory inv, SimpleContainer box, int rows) {
-            super(MenuType.GENERIC_9x3, syncId, inv, box, rows);
+        private final Map<Integer, Runnable> clicks;
+        private boolean used;
+
+        InfoMenu(int syncId, Inventory inv, SimpleContainer box, int rows, Map<Integer, Runnable> clicks) {
+            super(rows == 6 ? MenuType.GENERIC_9x6 : MenuType.GENERIC_9x3, syncId, inv, box, rows);
+            this.clicks = clicks;
         }
 
         @Override
         public void clicked(int slot, int button, ContainerInput input, Player player) {
             sendAllDataToRemote();
+            if (used || !(player instanceof ServerPlayer p) || !clicks.containsKey(slot)) return;
+            if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
+            used = true; // jeder Knopf zählt nur einmal, keine Doppelkäufe
+            p.level().getServer().execute(clicks.get(slot));
         }
 
         @Override
@@ -1114,7 +1170,15 @@ public class CaneSell implements ModInitializer {
 
     private void tick(MinecraftServer server) {
         if (++ticks % 20 != 0) return;
-        for (ServerPlayer p : server.getPlayerList().getPlayers()) updateTools(p);
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            updateTools(p);
+            ItemStack held = p.getMainHandItem();
+            if (sellable(held)) {
+                p.connection.send(new ClientboundSetActionBarTextPacket(Component.literal(
+                        "Stück: " + money(price(held.getItem()))
+                                + " | Stapel: " + money(price(held.getItem()) * held.getCount()))));
+            }
+        }
         for (var level : server.getAllLevels()) {
             for (Spawner s : spawner.liste.values()) {
                 BlockPos pos = BlockPos.of(s.pos);
