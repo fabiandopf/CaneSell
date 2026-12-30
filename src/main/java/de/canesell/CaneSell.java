@@ -82,6 +82,7 @@ public class CaneSell implements ModInitializer {
         double geld;
         boolean book;
         boolean bonus;
+        int seenUpdates;
         long daily;
         int streak;
         Map<String, Long> verkauft = new HashMap<>();
@@ -1407,6 +1408,12 @@ public class CaneSell implements ModInitializer {
 
     private void welcome(ServerPlayer p) {
         Konto k = konto(p);
+        // Neues Update: Fenster kurz nach dem Join einmal öffnen
+        if (k.seenUpdates < UPDATES.size() && p.tickCount > 60 && p.containerMenu == p.inventoryMenu) {
+            k.seenUpdates = UPDATES.size();
+            save("data.json", daten);
+            openUpdates(p);
+        }
         if (!k.book) {
             k.book = true;
             give(p, guide());
