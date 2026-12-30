@@ -15,13 +15,13 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.numbers.BlankFormat;
-import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetScorePacket;
@@ -82,6 +82,8 @@ public class CaneSell implements ModInitializer {
         double geld;
         boolean book;
         boolean bonus;
+        long daily;
+        int streak;
         Map<String, Long> verkauft = new HashMap<>();
     }
 
@@ -153,6 +155,13 @@ public class CaneSell implements ModInitializer {
                 else for (var e : top()) reply(c, e.getValue().name + ": " + money(e.getValue().geld));
                 return 1;
             }));
+            dispatcher.register(Commands.literal("pay")
+                    .then(Commands.argument("player", StringArgumentType.word())
+                            .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                    c.getSource().getOnlinePlayerNames(), builder))
+                            .then(Commands.argument("amount", DoubleArgumentType.doubleArg(1, 1e12))
+                                    .executes(this::pay))));
+            dispatcher.register(Commands.literal("daily").executes(this::daily));
             dispatcher.register(Commands.literal("shop").executes(c -> {
                 openShop(c.getSource().getPlayerOrException(), "start");
                 return 1;
@@ -921,6 +930,14 @@ public class CaneSell implements ModInitializer {
         k.geld = Math.round((k.geld - value) * 100) / 100.0;
         save("data.json", daten);
         Tool t = TOOLS.get(type);
+        ItemStack s = toolItem(type);
+        give(p, s);
+        p.sendSystemMessage(Component.literal("✓ Bought: " + t.name() + " for " + money(value))
+                .withStyle(ChatFormatting.GREEN));
+    }
+
+    private static ItemStack toolItem(String type) {
+        Tool t = TOOLS.get(type);
         ItemStack s = new ItemStack(t.item());
         CompoundTag tag = new CompoundTag();
         tag.putString("canesell_tool", type);
@@ -930,9 +947,7 @@ public class CaneSell implements ModInitializer {
         if (!type.equals("bucket")) s.set(DataComponents.UNBREAKABLE, Unit.INSTANCE);
         s.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
         describe(s);
-        give(p, s);
-        p.sendSystemMessage(Component.literal("✓ Bought: " + t.name() + " for " + money(value))
-                .withStyle(ChatFormatting.GREEN));
+        return s;
     }
 
     private void updateTools(ServerPlayer p) {
@@ -1174,6 +1189,110 @@ public class CaneSell implements ModInitializer {
         }
     }
 
+    // ---------- Pay und Daily Reward ----------
+
+    private int pay(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        ServerPlayer from = c.getSource().getPlayerOrException();
+        String name = StringArgumentType.getString(c, "player");
+        ServerPlayer to = c.getSource().getServer().getPlayerList().getPlayers().stream()
+                .filter(p -> p.getScoreboardName().equalsIgnoreCase(name)).findFirst().orElse(null);
+        double amount = Math.round(DoubleArgumentType.getDouble(c, "amount") * 100) / 100.0;
+        if (to == null || to == from) {
+            msg(from, to == null ? "Player not online: " + name : "You cannot pay yourself.");
+            return 0;
+        }
+        Konto sender = konto(from);
+        if (sender.geld < amount) {
+            from.sendSystemMessage(Component.literal("Not enough money.").withStyle(ChatFormatting.RED));
+            return 0;
+        }
+        Konto receiver = konto(to);
+        sender.geld = Math.round((sender.geld - amount) * 100) / 100.0;
+        receiver.geld = Math.round((receiver.geld + amount) * 100) / 100.0;
+        save("data.json", daten);
+        from.sendSystemMessage(Component.literal("✓ You paid " + to.getScoreboardName() + " " + money(amount))
+                .withStyle(ChatFormatting.GREEN));
+        to.sendSystemMessage(Component.literal("✓ " + from.getScoreboardName() + " paid you " + money(amount))
+                .withStyle(ChatFormatting.GREEN));
+        return 1;
+    }
+
+    // Alle 24 Stunden eine Belohnung. Der Fortschritt zählt Abholungen und verfällt nicht.
+    private int daily(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        ServerPlayer p = c.getSource().getPlayerOrException();
+        Konto k = konto(p);
+        long day = 24L * 60 * 60 * 1000;
+        long since = System.currentTimeMillis() - k.daily;
+        if (since < day) {
+            long minutes = (day - since) / 60_000;
+            msg(p, "Next daily reward in " + minutes / 60 + "h " + minutes % 60 + "min");
+            return 0;
+        }
+        k.streak++;
+        k.daily = System.currentTimeMillis();
+        int d = (k.streak - 1) % 365 + 1; // nach 365 Tagen beginnt der Plan neu
+        String reward = reward(p, k, d);
+        save("data.json", daten);
+        int next = Math.min(365, (d / 30 + 1) * 30);
+        p.sendSystemMessage(Component.literal("✓ Day " + d + ": " + reward).withStyle(ChatFormatting.GREEN));
+        if (next > d) msg(p, "Next big reward on day " + next);
+        return 1;
+    }
+
+    private String reward(ServerPlayer p, Konto k, int d) {
+        if (d == 365) {
+            k.geld += 5_000_000;
+            return "YEAR REWARD! " + money(5_000_000) + ", " + items(p, Items.NETHERITE_BLOCK, 4)
+                    + " and " + items(p, Items.BEACON, 1);
+        }
+        if (d % 30 == 0) {
+            // abwechselnd Spawner (Tag 30, 90, ...) und Star-Tool (Tag 60, 120, ...)
+            int month = d / 30;
+            if (month % 2 == 1) {
+                String type = List.copyOf(TYPEN.keySet()).get(month / 2 % TYPEN.size());
+                give(p, spawnerItem(type));
+                return TYPEN.get(type).name() + "-Spawner";
+            }
+            String type = List.copyOf(TOOLS.keySet()).get((month / 2 - 1) % TOOLS.size());
+            give(p, toolItem(type));
+            return TOOLS.get(type).name() + " (48 hours)";
+        }
+        if (d % 100 == 0) return items(p, Items.NETHERITE_INGOT, 4);
+        if (d % 7 == 0) {
+            // Wochenbelohnung per Zufall: 2M, ein Spawner oder ein Star-Tool
+            int pick = random.nextInt(3);
+            if (pick == 0) {
+                k.geld += 2_000_000;
+                return "WEEKLY JACKPOT! " + money(2_000_000);
+            }
+            if (pick == 1) {
+                String type = List.copyOf(TYPEN.keySet()).get(random.nextInt(TYPEN.size()));
+                give(p, spawnerItem(type));
+                return "WEEKLY JACKPOT! " + TYPEN.get(type).name() + "-Spawner";
+            }
+            String type = List.copyOf(TOOLS.keySet()).get(random.nextInt(TOOLS.size()));
+            give(p, toolItem(type));
+            return "WEEKLY JACKPOT! " + TOOLS.get(type).name() + " (48 hours)";
+        }
+        return switch (d % 6) {
+            case 1 -> items(p, Items.IRON_INGOT, 32);
+            case 3 -> items(p, Items.GOLDEN_CARROT, 32);
+            case 4 -> items(p, Items.DIAMOND, 3);
+            case 5 -> items(p, Items.GOLDEN_APPLE, 4);
+            default -> {
+                // Geld wächst jeden Monat um 2K
+                double amount = 5_000 + 2_000 * (d / 30);
+                k.geld += amount;
+                yield money(amount);
+            }
+        };
+    }
+
+    private String items(ServerPlayer p, Item item, int amount) {
+        for (int left = amount; left > 0; left -= 64) give(p, new ItemStack(item, Math.min(64, left)));
+        return amount + "x " + new ItemStack(item).getHoverName().getString();
+    }
+
     // ---------- Willkommensbuch ----------
 
     private static boolean isGuide(ItemStack s) {
@@ -1202,7 +1321,7 @@ public class CaneSell implements ModInitializer {
                 "Welcome to CaneSell!\n\nHold this book to get your first 10K $.\n(Once per player)",
                 "CURRENT META\n\nSugar Cane\n" + money(price(Items.SUGAR_CANE))
                         + " each\n\nBuild a farm and sell it!",
-                "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things",
+                "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things\n/pay name amount\n/daily - reward",
                 "SELLING\n\n/sell - sell menu\n/sell hand\n/sell all\n/worth - item value\n/sellprices",
                 "SELL MULTI\n\n/sellmulti\n\n+0.1 per 10,000 items sold per category. Max x3.0.",
                 "SPAWNERS\n\nBuy in /shop. Right click to collect items and XP.",
@@ -1292,11 +1411,6 @@ public class CaneSell implements ModInitializer {
         if (ticks % 20 != 0) return;
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             updateTools(p);
-            ItemStack held = p.getMainHandItem();
-            if (held.getCount() > 1 && sellable(held)) {
-                p.connection.send(new ClientboundSetActionBarTextPacket(Component.literal(
-                        held.getCount() + "x = " + money(price(held.getItem()) * held.getCount()))));
-            }
         }
         for (var level : server.getAllLevels()) {
             for (Spawner s : spawner.liste.values()) {
