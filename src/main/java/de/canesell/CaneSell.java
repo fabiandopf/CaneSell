@@ -1376,7 +1376,7 @@ public class CaneSell implements ModInitializer {
                     "Collect items and XP")),
             new Update("Star Tools", Items.NETHERITE_PICKAXE, List.of("Pickaxe, Shovel, Axe",
                     "Bucket and Sell-Axe", "Each lasts 48 hours")),
-            new Update("New Design", Items.GREEN_DYE, List.of("Green menus", "Prices below item names",
+            new Update("New Design", Items.EMERALD_BLOCK, List.of("Green menus", "Prices below item names",
                     "Guide book with 10K $ bonus")),
             new Update("Rewards", Items.NETHER_STAR, List.of("/pay", "/daily with 365 days",
                     "Weekly jackpot", "/updates")));
