@@ -66,6 +66,11 @@ import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
+import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
+import net.minecraft.world.phys.Vec3;
+import java.util.function.Consumer;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -82,6 +87,7 @@ public class CaneSell implements ModInitializer {
         double geld;
         boolean book;
         boolean bonus;
+        long coins;
         int seenUpdates;
         long daily;
         int streak;
@@ -118,6 +124,7 @@ public class CaneSell implements ModInitializer {
         }
 
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
+        initAfk();
         initSpawners();
         initTools();
 
@@ -162,6 +169,16 @@ public class CaneSell implements ModInitializer {
                                     c.getSource().getOnlinePlayerNames(), builder))
                             .then(Commands.argument("amount", DoubleArgumentType.doubleArg(1, 1e12))
                                     .executes(this::pay))));
+            dispatcher.register(Commands.literal("afk").executes(c -> {
+                toggleAfk(c.getSource().getPlayerOrException());
+                return 1;
+            }));
+            for (String name : List.of("crates", "crate")) {
+                dispatcher.register(Commands.literal(name).executes(c -> {
+                    openCrates(c.getSource().getPlayerOrException());
+                    return 1;
+                }));
+            }
             dispatcher.register(Commands.literal("daily").executes(c -> {
                 openDaily(c.getSource().getPlayerOrException(), -1);
                 return 1;
@@ -1331,6 +1348,247 @@ public class CaneSell implements ModInitializer {
         return amount + "x " + new ItemStack(item).getHoverName().getString();
     }
 
+    // ---------- Crates ----------
+
+    record Gewinn(String name, Item icon, int chance, Consumer<ServerPlayer> give) {}
+
+    record Crate(String name, Item icon, int cost, List<Gewinn> wins) {}
+
+    private Gewinn moneyWin(int chance, double amount) {
+        return new Gewinn(money(amount), Items.EMERALD, chance, p -> {
+            konto(p).geld += amount;
+            save("data.json", daten);
+        });
+    }
+
+    private Gewinn itemWin(int chance, Item item, int amount) {
+        return new Gewinn(amount + "x " + new ItemStack(item).getHoverName().getString(), item, chance,
+                p -> items(p, item, amount));
+    }
+
+    private Gewinn spawnerWin(int chance, int amount) {
+        return new Gewinn(amount + "x random Spawner", Items.SPAWNER, chance, p -> {
+            List<String> types = List.copyOf(TYPEN.keySet());
+            for (int i = 0; i < amount; i++) give(p, spawnerItem(types.get(random.nextInt(types.size()))));
+        });
+    }
+
+    private Gewinn toolWin(int chance) {
+        return new Gewinn("Random Star Tool", Items.NETHERITE_PICKAXE, chance, p -> {
+            List<String> types = List.copyOf(TOOLS.keySet());
+            give(p, toolItem(types.get(random.nextInt(types.size()))));
+        });
+    }
+
+    // Die Chancen jeder Crate ergeben zusammen 100
+    private List<Crate> crates() {
+        return List.of(
+                new Crate("Common Crate", Items.CHEST, 60, List.of(moneyWin(30, 10_000),
+                        itemWin(25, Items.IRON_INGOT, 32), itemWin(20, Items.GOLDEN_CARROT, 16),
+                        itemWin(15, Items.DIAMOND, 5), moneyWin(8, 50_000), toolWin(2))),
+                new Crate("Rare Crate", Items.EMERALD_BLOCK, 180, List.of(moneyWin(35, 100_000),
+                        itemWin(25, Items.DIAMOND, 16), itemWin(20, Items.NETHERITE_INGOT, 1),
+                        moneyWin(12, 500_000), spawnerWin(5, 1), toolWin(3))),
+                new Crate("Epic Crate", Items.ENDER_CHEST, 420, List.of(moneyWin(35, 500_000),
+                        itemWin(20, Items.NETHERITE_INGOT, 4), spawnerWin(20, 1), toolWin(20),
+                        moneyWin(5, 2_000_000))),
+                new Crate("Legendary Crate", Items.NETHER_STAR, 900, List.of(moneyWin(35, 2_000_000),
+                        spawnerWin(25, 2), toolWin(20), itemWin(10, Items.HEAVY_CORE, 1),
+                        moneyWin(8, 10_000_000), itemWin(2, Items.ELYTRA, 1))));
+    }
+
+    private void openCrates(ServerPlayer p) {
+        SimpleContainer box = new SimpleContainer(27);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        List<Crate> list = crates();
+        for (int i = 0; i < list.size(); i++) {
+            Crate c = list.get(i);
+            int slot = 10 + i * 2;
+            box.setItem(slot, icon(c.icon(), c.name(), "Cost: " + c.cost() + " coins", "Click to see prizes"));
+            clicks.put(slot, () -> openCrate(p, c));
+        }
+        box.setItem(22, icon(Items.GOLD_NUGGET, "Your coins: " + konto(p).coins));
+        openInfo(p, box, "Crates", clicks);
+    }
+
+    private void openCrate(ServerPlayer p, Crate c) {
+        SimpleContainer box = new SimpleContainer(27);
+        for (int i = 0; i < c.wins().size(); i++) {
+            Gewinn g = c.wins().get(i);
+            box.setItem(10 + i, icon(g.icon(), g.name(), "Chance: " + g.chance() + "%"));
+        }
+        box.setItem(18, icon(Items.ARROW, "Back"));
+        box.setItem(22, icon(Items.EMERALD_BLOCK, "Open " + c.name(), "Cost: " + c.cost() + " coins",
+                "You have: " + konto(p).coins));
+        openInfo(p, box, c.name(), Map.of(18, () -> openCrates(p), 22, () -> spin(p, c)));
+    }
+
+    private Gewinn roll(Crate c) {
+        int r = random.nextInt(100);
+        for (Gewinn g : c.wins()) {
+            r -= g.chance();
+            if (r < 0) return g;
+        }
+        return c.wins().get(0);
+    }
+
+    private void spin(ServerPlayer p, Crate c) {
+        Konto k = konto(p);
+        if (k.coins < c.cost()) {
+            p.sendSystemMessage(Component.literal("Not enough coins.").withStyle(ChatFormatting.RED));
+            return;
+        }
+        k.coins -= c.cost();
+        save("data.json", daten);
+        SimpleContainer box = new SimpleContainer(27);
+        box.setItem(4, icon(Items.HOPPER, "Your prize"));
+        frame(box);
+        List<Gewinn> strip = new ArrayList<>();
+        for (int i = 0; i < SCHRITTE + 9; i++) strip.add(roll(c));
+        p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SpinMenu(syncId, inv, box, strip),
+                title(c.name())));
+    }
+
+    private static final int SCHRITTE = 35;
+
+    private void sound(ServerPlayer p, String sound) {
+        MinecraftServer server = p.level().getServer();
+        String n = p.getScoreboardName();
+        server.getCommands().performPrefixedCommand(server.createCommandSourceStack().withSuppressedOutput(),
+                "execute at " + n + " run playsound " + sound + " player " + n);
+    }
+
+    // Die mittlere Reihe läuft durch und wird langsamer. Der Gewinn steht am Ende in der Mitte.
+    private class SpinMenu extends ChestMenu {
+        private final SimpleContainer box;
+        private final List<Gewinn> strip;
+        private int step;
+        private int wait;
+        private boolean paid;
+
+        SpinMenu(int syncId, Inventory inv, SimpleContainer box, List<Gewinn> strip) {
+            super(MenuType.GENERIC_9x3, syncId, inv, box, 3);
+            this.box = box;
+            this.strip = strip;
+            draw();
+        }
+
+        private void draw() {
+            for (int i = 0; i < 9; i++) {
+                Gewinn g = strip.get(step + i);
+                box.setItem(9 + i, icon(g.icon(), g.name()));
+            }
+        }
+
+        void tick(ServerPlayer p) {
+            if (paid || --wait > 0) return;
+            if (step < SCHRITTE) {
+                step++;
+                wait = step < 20 ? 2 : step < 30 ? 4 : 8;
+                draw();
+                sound(p, "minecraft:block.note_block.hat");
+            } else {
+                pay(p);
+                sound(p, "minecraft:entity.player.levelup");
+            }
+        }
+
+        // Gewinn genau einmal auszahlen
+        private void pay(ServerPlayer p) {
+            if (paid) return;
+            paid = true;
+            Gewinn win = strip.get(SCHRITTE + 4);
+            win.give().accept(p);
+            p.sendSystemMessage(Component.literal("✓ You won: " + win.name()).withStyle(ChatFormatting.GREEN));
+        }
+
+        // Wer früher schließt oder rausgeht, bekommt den Gewinn sofort
+        @Override
+        public void removed(Player player) {
+            super.removed(player);
+            if (player instanceof ServerPlayer p) pay(p);
+        }
+
+        @Override
+        public void clicked(int slot, int button, ContainerInput input, Player player) {
+            sendAllDataToRemote();
+        }
+
+        @Override
+        public ItemStack quickMoveStack(Player player, int slot) {
+            return ItemStack.EMPTY;
+        }
+    }
+
+    // ---------- AFK und Coins ----------
+
+    static class Afk {
+        ServerPlayer player;
+        Vec3 start;
+        int ticks;
+    }
+
+    private final Map<UUID, Afk> afk = new HashMap<>();
+    private final Map<UUID, Long> lastHurt = new HashMap<>();
+
+    private void toggleAfk(ServerPlayer p) {
+        if (afk.containsKey(p.getUUID())) {
+            endAfk(p);
+            return;
+        }
+        // nicht als Fluchtweg aus einem Kampf nutzbar
+        if (System.currentTimeMillis() - lastHurt.getOrDefault(p.getUUID(), 0L) < 10_000) {
+            msg(p, "You took damage recently. Wait 10 seconds.");
+            return;
+        }
+        Afk a = new Afk();
+        a.player = p;
+        a.start = p.position();
+        afk.put(p.getUUID(), a);
+        p.sendSystemMessage(Component.literal("You are now AFK: protected, 1 coin per minute. Move to stop.")
+                .withStyle(ChatFormatting.GREEN));
+    }
+
+    private void endAfk(Player player) {
+        if (afk.remove(player.getUUID()) != null && player instanceof ServerPlayer p) {
+            msg(p, "You are no longer AFK.");
+        }
+    }
+
+    private void tickAfk(MinecraftServer server) {
+        for (Afk a : new ArrayList<>(afk.values())) {
+            ServerPlayer p = a.player;
+            if (!server.getPlayerList().getPlayers().contains(p)) {
+                afk.values().remove(a);
+            } else if (p.position().distanceToSqr(a.start) > 0.25) {
+                endAfk(p);
+            } else if (++a.ticks % 1200 == 0) {
+                konto(p).coins++;
+                save("data.json", daten);
+            }
+        }
+    }
+
+    // Wer AFK ist und etwas tut, beendet damit AFK; die Aktion selbst wird abgebrochen
+    private InteractionResult stopAction(Player player) {
+        if (!afk.containsKey(player.getUUID())) return InteractionResult.PASS;
+        endAfk(player);
+        return InteractionResult.FAIL;
+    }
+
+    private void initAfk() {
+        ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
+            if (afk.containsKey(entity.getUUID())) return false;
+            if (entity instanceof ServerPlayer) lastHurt.put(entity.getUUID(), System.currentTimeMillis());
+            return true;
+        });
+        AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> stopAction(player));
+        AttackBlockCallback.EVENT.register((player, world, hand, pos, direction) -> stopAction(player));
+        UseItemCallback.EVENT.register((player, world, hand) -> stopAction(player));
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> stopAction(player));
+        UseEntityCallback.EVENT.register((player, world, hand, entity, hit) -> stopAction(player));
+    }
+
     // ---------- Daily-Menü ----------
 
     record Vorschau(Item icon, String text) {}
@@ -1412,15 +1670,19 @@ public class CaneSell implements ModInitializer {
             new Update("Rewards", Items.NETHER_STAR, List.of("/pay", "/daily with 365 days",
                     "Weekly jackpot", "/updates")),
             new Update("More Redstone", Items.REDSTONE, List.of("Rails and minecarts", "Slime, TNT and more",
-                    "Daily rewards by week")));
+                    "Daily rewards by week")),
+            new Update("AFK Coins", Items.GOLD_NUGGET, List.of("/afk protects you", "1 coin per minute",
+                    "Moving ends AFK")),
+            new Update("Crates", Items.ENDER_CHEST, List.of("4 crates for AFK coins", "Spinning animation",
+                    "/crates")));
 
     private void openUpdates(ServerPlayer p) {
         SimpleContainer box = new SimpleContainer(27);
         Map<Integer, Runnable> clicks = new HashMap<>();
         for (int i = 0; i < UPDATES.size(); i++) {
             Update u = UPDATES.get(i);
-            box.setItem(10 + i, icon(u.icon(), "Update " + (i + 1) + ": " + u.name(), "Click for details"));
-            clicks.put(10 + i, () -> openUpdate(p, u));
+            box.setItem(9 + i, icon(u.icon(), "Update " + (i + 1) + ": " + u.name(), "Click for details"));
+            clicks.put(9 + i, () -> openUpdate(p, u));
         }
         openInfo(p, box, "Updates", clicks);
     }
@@ -1466,7 +1728,7 @@ public class CaneSell implements ModInitializer {
                 "Welcome to CaneSell!\n\nHold this book to get your first 10K $.\n(Once per player)",
                 "CURRENT META\n\nSugar Cane\n" + money(price(Items.SUGAR_CANE))
                         + " each\n\nBuild a farm and sell it!",
-                "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things\n/pay name amount\n/daily - rewards\n/updates",
+                "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things\n/pay name amount\n/daily - rewards\n/updates\n/afk - earn coins\n/crates",
                 "SELLING\n\n/sell - sell menu\n/sell hand\n/sell all\n/worth - item value\n/sellprices",
                 "SELL MULTI\n\n/sellmulti\n\n+0.1 per 10,000 items sold per category. Max x3.0.",
                 "SPAWNERS\n\nBuy in /shop. Right click to collect items and XP.",
@@ -1551,6 +1813,10 @@ public class CaneSell implements ModInitializer {
     // ---------- Geld-Anzeige rechts ----------
 
     private void tick(MinecraftServer server) {
+        tickAfk(server);
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            if (p.containerMenu instanceof SpinMenu spin) spin.tick(p);
+        }
         if (++ticks % 5 == 0) {
             for (ServerPlayer p : server.getPlayerList().getPlayers()) {
                 welcome(p);
@@ -1578,7 +1844,10 @@ public class CaneSell implements ModInitializer {
                 p.connection.send(new ClientboundSetObjectivePacket(o, 0));
                 p.connection.send(new ClientboundSetDisplayObjectivePacket(DisplaySlot.SIDEBAR, o));
             }
-            p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 0,
+            p.connection.send(new ClientboundSetScorePacket("coins", "canesell", 0,
+                    Optional.of(Component.literal("Coins: " + konto(p).coins)),
+                    Optional.of(BlankFormat.INSTANCE)));
+            p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 1,
                     Optional.of(Component.literal("Money: " + money(konto(p).geld))),
                     Optional.of(BlankFormat.INSTANCE)));
         }
