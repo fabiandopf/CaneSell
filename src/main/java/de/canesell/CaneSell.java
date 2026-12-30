@@ -21,11 +21,13 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.numbers.BlankFormat;
+import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetScorePacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.Filterable;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.SimpleMenuProvider;
@@ -42,6 +44,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.item.component.ResolvableProfile;
+import net.minecraft.world.item.component.WrittenBookContent;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.scores.DisplaySlot;
 import net.minecraft.world.scores.Objective;
@@ -77,6 +80,8 @@ public class CaneSell implements ModInitializer {
     static class Konto {
         String name = "";
         double geld;
+        boolean book;
+        boolean bonus;
         Map<String, Long> verkauft = new HashMap<>();
     }
 
@@ -121,11 +126,11 @@ public class CaneSell implements ModInitializer {
             for (String name : List.of("money", "bal")) {
                 dispatcher.register(Commands.literal(name).executes(c -> {
                     ServerPlayer p = c.getSource().getPlayerOrException();
-                    msg(p, "Kontostand: " + money(konto(p).geld));
+                    msg(p, "Balance: " + money(konto(p).geld));
                     return 1;
                 }));
             }
-            dispatcher.register(Commands.literal("sellpreise").executes(c -> {
+            dispatcher.register(Commands.literal("sellprices").executes(c -> {
                 openPrices(c.getSource().getPlayerOrException(), 0);
                 return 1;
             }));
@@ -138,9 +143,9 @@ public class CaneSell implements ModInitializer {
             dispatcher.register(Commands.literal("worth").executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException();
                 ItemStack s = p.getMainHandItem();
-                if (price(s.getItem()) <= 0) msg(p, "Nicht verkaufbar.");
-                else msg(p, "Stück: " + money(price(s.getItem()))
-                        + " | Stapel: " + money(price(s.getItem()) * s.getCount()));
+                if (price(s.getItem()) <= 0) msg(p, "Not sellable.");
+                else msg(p, "Each: " + money(price(s.getItem()))
+                        + " | Stack: " + money(price(s.getItem()) * s.getCount()));
                 return 1;
             }));
             dispatcher.register(Commands.literal("baltop").executes(c -> {
@@ -155,26 +160,26 @@ public class CaneSell implements ModInitializer {
             // /caneadmin preis <item> <betrag>, Betrag 0 = nicht verkaufbar
             dispatcher.register(Commands.literal("caneadmin")
                     .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
-                    .executes(c -> reply(c, "/caneadmin preis <item> <betrag> (0 entfernt) | shop <item> <betrag> | reload | reset"))
-                    .then(Commands.literal("preis")
+                    .executes(c -> reply(c, "/caneadmin price <item> <amount> (0 removes) | shop <item> <amount> | reload | reset"))
+                    .then(Commands.literal("price")
                             .then(Commands.argument("item", StringArgumentType.word())
-                                    .then(Commands.argument("betrag", DoubleArgumentType.doubleArg(0, 1e9))
+                                    .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e9))
                                             .executes(this::setPrice))))
                     .then(Commands.literal("shop")
                             .then(Commands.argument("item", StringArgumentType.word())
-                                    .then(Commands.argument("betrag", DoubleArgumentType.doubleArg(0, 1e12))
+                                    .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
                                             .executes(this::setShopPrice))))
                     .then(Commands.literal("reload").executes(c -> {
                         preise = null;
                         shop = null;
-                        return reply(c, "Preise neu geladen.");
+                        return reply(c, "Prices reloaded.");
                     }))
                     .then(Commands.literal("reset").executes(c -> {
                         preise = defaults();
                         save("preise4.json", preise);
                         shop = shopDefaults();
                         save("shop3.json", shop);
-                        return reply(c, "Standardpreise wiederhergestellt.");
+                        return reply(c, "Default prices restored.");
                     })));
         });
     }
@@ -187,11 +192,11 @@ public class CaneSell implements ModInitializer {
     private int setPrice(CommandContext<CommandSourceStack> c) {
         String name = StringArgumentType.getString(c, "item");
         boolean exists = BuiltInRegistries.ITEM.stream().anyMatch(i -> id(i).equals(name));
-        if (!exists) return reply(c, "Unbekanntes Item: " + name);
-        double value = DoubleArgumentType.getDouble(c, "betrag");
+        if (!exists) return reply(c, "Unknown item: " + name);
+        double value = DoubleArgumentType.getDouble(c, "amount");
         preise().preise.put(name, value);
         save("preise4.json", preise);
-        return reply(c, name + " kostet jetzt " + money(value));
+        return reply(c, name + " now sells for " + money(value));
     }
 
     // ---------- Preise und Kategorien ----------
@@ -314,7 +319,7 @@ public class CaneSell implements ModInitializer {
         ServerPlayer p = c.getSource().getPlayerOrException();
         SimpleContainer box = new SimpleContainer(54);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SellMenu(syncId, inv, box),
-                Component.literal("Verkaufen")));
+                Component.literal("Sell")));
         return 1;
     }
 
@@ -390,7 +395,7 @@ public class CaneSell implements ModInitializer {
             counts.merge(cat, (long) s.getCount(), Long::sum);
         }
         if (amount == 0) {
-            p.sendSystemMessage(Component.literal("Nichts verkauft.").withStyle(ChatFormatting.RED));
+            p.sendSystemMessage(Component.literal("Nothing sold.").withStyle(ChatFormatting.RED));
             return;
         }
         counts.forEach((cat, n) -> k.verkauft.merge(cat, n, Long::sum));
@@ -398,8 +403,8 @@ public class CaneSell implements ModInitializer {
         k.geld = Math.round((k.geld + total) * 100) / 100.0;
         save("data.json", daten);
         String what = names.size() == 1 ? names.iterator().next() : "Items";
-        p.sendSystemMessage(Component.literal("✓ Verkauf erfolgreich! Du hast " + amount + "x " + what
-                + " für " + money(total) + " verkauft.").withStyle(ChatFormatting.GREEN));
+        p.sendSystemMessage(Component.literal("✓ Sale successful! You sold " + amount + "x " + what
+                + " for " + money(total) + ".").withStyle(ChatFormatting.GREEN));
         MinecraftServer server = p.level().getServer();
         String n = p.getScoreboardName();
         server.getCommands().performPrefixedCommand(server.createCommandSourceStack().withSuppressedOutput(),
@@ -417,14 +422,14 @@ public class CaneSell implements ModInitializer {
         for (int i = 0; i < 45 && current * 45 + i < items.size(); i++) {
             Item item = items.get(current * 45 + i);
             ItemStack s = new ItemStack(item);
-            s.set(DataComponents.LORE, new ItemLore(List.of(Component.literal("Verkauf: " + money(price(item))))));
+            s.set(DataComponents.LORE, new ItemLore(List.of(Component.literal("Sells for: " + money(price(item))))));
             box.setItem(i, s);
         }
-        box.setItem(45, button("Zurück"));
-        box.setItem(53, button("Weiter"));
+        box.setItem(45, button("Back"));
+        box.setItem(53, button("Next"));
         frame(box);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new PriceMenu(syncId, inv, box, current),
-                title("Preise " + (current + 1) + "/" + pages)));
+                title("Prices " + (current + 1) + "/" + pages)));
     }
 
     private static ItemStack button(String name) {
@@ -495,12 +500,12 @@ public class CaneSell implements ModInitializer {
         boolean spawner = name.startsWith("spawner_") && TYPEN.containsKey(name.substring(8));
         boolean tool = name.startsWith("tool_") && TOOLS.containsKey(name.substring(5));
         if (!spawner && !tool && BuiltInRegistries.ITEM.stream().noneMatch(i -> id(i).equals(name)))
-            return reply(c, "Unbekanntes Item: " + name);
-        double value = DoubleArgumentType.getDouble(c, "betrag");
+            return reply(c, "Unknown item: " + name);
+        double value = DoubleArgumentType.getDouble(c, "amount");
         if (value > 0) shop().preise.put(name, value);
         else shop().preise.remove(name);
         save("shop3.json", shop);
-        return reply(c, value > 0 ? name + " kostet im Shop " + money(value) : name + " aus dem Shop entfernt.");
+        return reply(c, value > 0 ? name + " costs in the shop: " + money(value) : name + " removed from the shop.");
     }
 
     private static String shopCategory(Item item) {
@@ -522,11 +527,11 @@ public class CaneSell implements ModInitializer {
         Map<Integer, Item> offers = new HashMap<>();
         Map<Integer, String> links = new HashMap<>();
         if (page.equals("start")) {
-            box.setItem(20, icon(Items.BREAD, "Essen"));
+            box.setItem(20, icon(Items.BREAD, "Food"));
             links.put(20, "essen");
             box.setItem(22, icon(Items.REDSTONE, "Redstone"));
             links.put(22, "redstone");
-            box.setItem(24, icon(Items.VILLAGER_SPAWN_EGG, "Spawn-Eier"));
+            box.setItem(24, icon(Items.VILLAGER_SPAWN_EGG, "Spawn Eggs"));
             links.put(24, "eier");
             box.setItem(30, icon(Items.SPAWNER, "Spawner"));
             links.put(30, "spawner");
@@ -536,30 +541,30 @@ public class CaneSell implements ModInitializer {
             int slot = 11;
             for (var e : TOOLS.entrySet()) {
                 box.setItem(slot, icon(e.getValue().item(), e.getValue().name(), e.getValue().info(),
-                        "Preis: " + money(toolPrice(e.getKey())), "Hält 48 Stunden"));
+                        "Price: " + money(toolPrice(e.getKey())), "Lasts 48 hours"));
                 links.put(slot++, "tool:" + e.getKey());
             }
-            box.setItem(49, icon(Items.ARROW, "Zurück"));
+            box.setItem(49, icon(Items.ARROW, "Back"));
             links.put(49, "start");
         } else if (page.equals("spawner")) {
             int slot = 10;
             for (var e : TYPEN.entrySet()) {
                 box.setItem(slot, icon(e.getValue().icon(), e.getValue().name() + "-Spawner",
-                        "Preis: " + money(spawnerPrice(e.getKey())), "Klick: 1x kaufen"));
+                        "Price: " + money(spawnerPrice(e.getKey())), "Click: buy 1"));
                 links.put(slot++, "buy:" + e.getKey());
             }
-            box.setItem(49, icon(Items.ARROW, "Zurück"));
+            box.setItem(49, icon(Items.ARROW, "Back"));
             links.put(49, "start");
         } else {
             int slot = 0;
             for (Item item : BuiltInRegistries.ITEM) {
                 Double value = shop().preise.get(id(item));
                 if (value == null || !shopCategory(item).equals(page) || slot >= 45) continue;
-                box.setItem(slot, icon(item, null, "Preis: " + money(value),
-                        "Linksklick: 1x | Rechtsklick: 16x"));
+                box.setItem(slot, icon(item, null, "Price: " + money(value),
+                        "Left click: 1x | Right click: 16x"));
                 offers.put(slot++, item);
             }
-            box.setItem(49, icon(Items.ARROW, "Zurück"));
+            box.setItem(49, icon(Items.ARROW, "Back"));
             links.put(49, "start");
         }
         frame(box);
@@ -623,7 +628,7 @@ public class CaneSell implements ModInitializer {
         double total = Math.round(value * amount * 100) / 100.0;
         Konto k = konto(p);
         if (k.geld < total) {
-            p.sendSystemMessage(Component.literal("Nicht genug Geld: " + money(total) + " benötigt.")
+            p.sendSystemMessage(Component.literal("Not enough money: " + money(total) + " needed.")
                     .withStyle(ChatFormatting.RED));
             return;
         }
@@ -635,8 +640,8 @@ public class CaneSell implements ModInitializer {
             if (!s.isEmpty()) p.level().addFreshEntity(
                     new ItemEntity(p.level(), p.getX(), p.getY(), p.getZ(), s));
         }
-        p.sendSystemMessage(Component.literal("✓ Gekauft: " + amount + "x "
-                + new ItemStack(item).getHoverName().getString() + " für " + money(total))
+        p.sendSystemMessage(Component.literal("✓ Bought: " + amount + "x "
+                + new ItemStack(item).getHoverName().getString() + " for " + money(total))
                 .withStyle(ChatFormatting.GREEN));
     }
 
@@ -662,12 +667,12 @@ public class CaneSell implements ModInitializer {
     private static final int MAX_LAGER = 10_000;
     private static final Map<String, Typ> TYPEN = new LinkedHashMap<>();
     static {
-        TYPEN.put("skeleton", new Typ("Skelett", Items.BONE, List.of(Items.BONE, Items.ARROW)));
-        TYPEN.put("cow", new Typ("Kuh", Items.LEATHER, List.of(Items.LEATHER, Items.BEEF)));
-        TYPEN.put("spider", new Typ("Spinnen", Items.STRING, List.of(Items.STRING, Items.SPIDER_EYE)));
+        TYPEN.put("skeleton", new Typ("Skeleton", Items.BONE, List.of(Items.BONE, Items.ARROW)));
+        TYPEN.put("cow", new Typ("Cow", Items.LEATHER, List.of(Items.LEATHER, Items.BEEF)));
+        TYPEN.put("spider", new Typ("Spider", Items.STRING, List.of(Items.STRING, Items.SPIDER_EYE)));
         TYPEN.put("creeper", new Typ("Creeper", Items.GUNPOWDER, List.of(Items.GUNPOWDER)));
         TYPEN.put("blaze", new Typ("Blaze", Items.BLAZE_ROD, List.of(Items.BLAZE_ROD)));
-        TYPEN.put("iron_golem", new Typ("Eisengolem", Items.IRON_INGOT, List.of(Items.IRON_INGOT, Items.POPPY)));
+        TYPEN.put("iron_golem", new Typ("Iron Golem", Items.IRON_INGOT, List.of(Items.IRON_INGOT, Items.POPPY)));
         TYPEN.put("zombified_piglin", new Typ("Gold", Items.GOLD_INGOT,
                 List.of(Items.GOLD_INGOT, Items.ROTTEN_FLESH)));
     }
@@ -688,7 +693,7 @@ public class CaneSell implements ModInitializer {
             if (!(player instanceof ServerPlayer p) || p.isSpectator()) return InteractionResult.PASS;
             Spawner clicked = spawner.liste.get(key(p, hit.getBlockPos()));
             if (clicked != null) {
-                if (!clicked.owner.equals(p.getStringUUID())) msg(p, "Das ist nicht dein Spawner.");
+                if (!clicked.owner.equals(p.getStringUUID())) msg(p, "This is not your spawner.");
                 else openSpawner(p, clicked);
                 return InteractionResult.SUCCESS;
             }
@@ -722,7 +727,7 @@ public class CaneSell implements ModInitializer {
             Spawner s = spawner.liste.get(key);
             if (s == null) return true;
             if (!s.owner.equals(p.getStringUUID())) {
-                msg(p, "Das ist nicht dein Spawner.");
+                msg(p, "This is not your spawner.");
                 return false;
             }
             produce(p, s);
@@ -795,14 +800,14 @@ public class CaneSell implements ModInitializer {
         double value = spawnerPrice(typ);
         Konto k = konto(p);
         if (k.geld < value) {
-            p.sendSystemMessage(Component.literal("Nicht genug Geld: " + money(value) + " benötigt.")
+            p.sendSystemMessage(Component.literal("Not enough money: " + money(value) + " needed.")
                     .withStyle(ChatFormatting.RED));
             return;
         }
         k.geld = Math.round((k.geld - value) * 100) / 100.0;
         save("data.json", daten);
         give(p, spawnerItem(typ));
-        p.sendSystemMessage(Component.literal("✓ Gekauft: " + TYPEN.get(typ).name() + "-Spawner für "
+        p.sendSystemMessage(Component.literal("✓ Bought: " + TYPEN.get(typ).name() + "-Spawner for "
                 + money(value)).withStyle(ChatFormatting.GREEN));
     }
 
@@ -812,10 +817,10 @@ public class CaneSell implements ModInitializer {
         int slot = 0;
         for (Item item : TYPEN.get(s.typ).drops()) {
             int n = s.lager.getOrDefault(id(item), 0);
-            if (n > 0) box.setItem(slot++, icon(item, null, "Im Speicher: " + n));
+            if (n > 0) box.setItem(slot++, icon(item, null, "Stored: " + n));
         }
-        box.setItem(21, icon(Items.CHEST, "Items einsammeln"));
-        box.setItem(23, icon(Items.EXPERIENCE_BOTTLE, "XP einsammeln", s.xp + " Level"));
+        box.setItem(21, icon(Items.CHEST, "Collect items"));
+        box.setItem(23, icon(Items.EXPERIENCE_BOTTLE, "Collect XP", s.xp + " levels"));
         frame(box);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SpawnerMenu(syncId, inv, box, s),
                 title(TYPEN.get(s.typ).name() + "-Spawner")));
@@ -870,11 +875,11 @@ public class CaneSell implements ModInitializer {
     private static final long LAUFZEIT = 48L * 60 * 60 * 1000;
     private static final Map<String, Tool> TOOLS = new LinkedHashMap<>();
     static {
-        TOOLS.put("pickaxe", new Tool("Star-Pickaxe", Items.NETHERITE_PICKAXE, "3x3 | Schleichen + Rechtsklick: Silk Touch"));
-        TOOLS.put("shovel", new Tool("Star-Shovel", Items.NETHERITE_SHOVEL, "Gräbt 3x3"));
-        TOOLS.put("axe", new Tool("Star-Axe", Items.NETHERITE_AXE, "Fällt Bäume | Schleichen + Rechtsklick: Silk Touch"));
-        TOOLS.put("bucket", new Tool("Star-Bucket", Items.BUCKET, "Entfernt Wasser und Lava im 3x3x3"));
-        TOOLS.put("sellaxe", new Tool("Star-Sell-Axe", Items.GOLDEN_AXE, "Kiste abbauen = Inhalt verkaufen"));
+        TOOLS.put("pickaxe", new Tool("Star-Pickaxe", Items.NETHERITE_PICKAXE, "3x3 | Sneak + right click: Silk Touch"));
+        TOOLS.put("shovel", new Tool("Star-Shovel", Items.NETHERITE_SHOVEL, "Digs 3x3"));
+        TOOLS.put("axe", new Tool("Star-Axe", Items.NETHERITE_AXE, "Fells trees | Sneak + right click: Silk Touch"));
+        TOOLS.put("bucket", new Tool("Star-Bucket", Items.BUCKET, "Removes water and lava (3x3x3)"));
+        TOOLS.put("sellaxe", new Tool("Star-Sell-Axe", Items.GOLDEN_AXE, "Break a chest to sell its contents"));
     }
 
     private boolean busy;
@@ -900,7 +905,7 @@ public class CaneSell implements ModInitializer {
     private static void describe(ItemStack s) {
         long minutes = Math.max(0, (expiry(s) - System.currentTimeMillis()) / 60_000);
         ItemLore lore = new ItemLore(List.of(Component.literal(TOOLS.get(tool(s)).info()),
-                Component.literal("Restzeit: " + minutes / 60 + "h " + minutes % 60 + "min")));
+                Component.literal("Time left: " + minutes / 60 + "h " + minutes % 60 + "min")));
         // Nur ändern, wenn nötig, sonst zuckt das Item in der Hand
         if (!lore.equals(s.get(DataComponents.LORE))) s.set(DataComponents.LORE, lore);
     }
@@ -909,7 +914,7 @@ public class CaneSell implements ModInitializer {
         double value = toolPrice(type);
         Konto k = konto(p);
         if (k.geld < value) {
-            p.sendSystemMessage(Component.literal("Nicht genug Geld: " + money(value) + " benötigt.")
+            p.sendSystemMessage(Component.literal("Not enough money: " + money(value) + " needed.")
                     .withStyle(ChatFormatting.RED));
             return;
         }
@@ -926,7 +931,7 @@ public class CaneSell implements ModInitializer {
         s.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
         describe(s);
         give(p, s);
-        p.sendSystemMessage(Component.literal("✓ Gekauft: " + t.name() + " für " + money(value))
+        p.sendSystemMessage(Component.literal("✓ Bought: " + t.name() + " for " + money(value))
                 .withStyle(ChatFormatting.GREEN));
     }
 
@@ -936,7 +941,7 @@ public class CaneSell implements ModInitializer {
             ItemStack s = inv.getItem(i);
             if (tool(s).isEmpty()) continue;
             if (expiry(s) <= System.currentTimeMillis()) {
-                msg(p, "Dein " + TOOLS.get(tool(s)).name() + " ist abgelaufen.");
+                msg(p, "Your " + TOOLS.get(tool(s)).name() + " has expired.");
                 inv.setItem(i, ItemStack.EMPTY);
             } else {
                 describe(s);
@@ -999,10 +1004,10 @@ public class CaneSell implements ModInitializer {
         if (s.getEnchantments().isEmpty()) {
             s.enchant(p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT)
                     .getOrThrow(Enchantments.SILK_TOUCH), 1);
-            msg(p, "Silk Touch an");
+            msg(p, "Silk Touch on");
         } else {
             s.set(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
-            msg(p, "Silk Touch aus");
+            msg(p, "Silk Touch off");
         }
         return InteractionResult.SUCCESS;
     }
@@ -1069,8 +1074,8 @@ public class CaneSell implements ModInitializer {
 
     // ---------- Menüs: Sellmulti und Baltop ----------
 
-    private static final String[] NAMEN = {"Pflanzen", "Blöcke", "Redstone", "Erze & Mineralien",
-            "Mob-Drops", "Essen", "Holz", "Nether", "End", "Sonstiges"};
+    private static final String[] NAMEN = {"Plants", "Blocks", "Redstone", "Ores & Minerals",
+            "Mob Drops", "Food", "Wood", "Nether", "End", "Other"};
     private static final Item[] SYMBOLE = {Items.SUGAR_CANE, Items.STONE, Items.REDSTONE, Items.DIAMOND,
             Items.BONE, Items.BREAD, Items.OAK_LOG, Items.NETHERRACK, Items.END_STONE, Items.CHEST};
 
@@ -1081,21 +1086,21 @@ public class CaneSell implements ModInitializer {
         for (int i = 0; i < KATEGORIEN.size(); i++) {
             int slot = (i < 5 ? 2 : 11) + i % 5;
             int index = i;
-            box.setItem(slot, icon(SYMBOLE[i], NAMEN[i], "Klick für Details"));
+            box.setItem(slot, icon(SYMBOLE[i], NAMEN[i], "Click for details"));
             clicks.put(slot, () -> openDetail(p, index));
         }
-        openInfo(p, box, "Deine Sellmultis", clicks);
+        openInfo(p, box, "Your Sell Multipliers", clicks);
     }
 
     private void openDetail(ServerPlayer p, int i) {
         long n = konto(p).verkauft.getOrDefault(KATEGORIEN.get(i), 0L);
-        String next = n >= 200_000 ? "Maximum erreicht"
-                : String.format(Locale.GERMANY, "Noch %,d bis x%.1f", 10_000 - n % 10_000, multi(n) + 0.1);
+        String next = n >= 200_000 ? "Maximum reached"
+                : String.format(Locale.US, "%,d more for x%.1f", 10_000 - n % 10_000, multi(n) + 0.1);
         SimpleContainer box = new SimpleContainer(27);
-        box.setItem(11, icon(Items.EMERALD, String.format(Locale.GERMANY, "Multi: x%.1f", multi(n))));
-        box.setItem(13, icon(SYMBOLE[i], String.format(Locale.GERMANY, "Verkauft: %,d", n)));
+        box.setItem(11, icon(Items.EMERALD, String.format(Locale.US, "Multi: x%.1f", multi(n))));
+        box.setItem(13, icon(SYMBOLE[i], String.format(Locale.US, "Sold: %,d", n)));
         box.setItem(15, icon(Items.EXPERIENCE_BOTTLE, next));
-        box.setItem(22, icon(Items.ARROW, "Zurück"));
+        box.setItem(22, icon(Items.ARROW, "Back"));
         openInfo(p, box, NAMEN[i], Map.of(22, () -> openMulti(p)));
     }
 
@@ -1120,16 +1125,16 @@ public class CaneSell implements ModInitializer {
             head.set(DataComponents.PROFILE, ResolvableProfile.createUnresolved(UUID.fromString(e.getKey())));
             box.setItem(row * 9 + 4, head);
         }
-        box.setItem(49, icon(Items.ARROW, page == 0 ? "Platz 6 bis 10" : "Platz 1 bis 5"));
+        box.setItem(49, icon(Items.ARROW, page == 0 ? "Ranks 6-10" : "Ranks 1-5"));
         openInfo(p, box, "Baltop", Map.of(49, () -> openBaltop(p, 1 - page)));
     }
 
     private void confirm(ServerPlayer p, Item item, String name, double value, String page, Runnable purchase) {
         SimpleContainer box = new SimpleContainer(27);
-        box.setItem(11, icon(Items.EMERALD_BLOCK, "Bestätigen"));
-        box.setItem(13, icon(item, name, "Preis: " + money(value)));
-        box.setItem(15, icon(Items.REDSTONE_BLOCK, "Abbrechen"));
-        openInfo(p, box, "Wirklich kaufen?", Map.of(
+        box.setItem(11, icon(Items.EMERALD_BLOCK, "Confirm"));
+        box.setItem(13, icon(item, name, "Price: " + money(value)));
+        box.setItem(15, icon(Items.REDSTONE_BLOCK, "Cancel"));
+        openInfo(p, box, "Confirm purchase?", Map.of(
                 11, () -> {
                     purchase.run();
                     openShop(p, page);
@@ -1169,11 +1174,58 @@ public class CaneSell implements ModInitializer {
         }
     }
 
+    // ---------- Willkommensbuch ----------
+
+    private static boolean isGuide(ItemStack s) {
+        CustomData data = s.get(DataComponents.CUSTOM_DATA);
+        return data != null && !data.copyTag().getStringOr("canesell_book", "").isEmpty();
+    }
+
+    private void welcome(ServerPlayer p) {
+        Konto k = konto(p);
+        if (!k.book) {
+            k.book = true;
+            give(p, guide());
+            save("data.json", daten);
+        }
+        if (!k.bonus && (isGuide(p.getMainHandItem()) || isGuide(p.getOffhandItem()))) {
+            k.bonus = true;
+            k.geld += 10_000;
+            save("data.json", daten);
+            p.sendSystemMessage(Component.literal("✓ Welcome bonus: you received " + money(10_000) + "!")
+                    .withStyle(ChatFormatting.GREEN));
+        }
+    }
+
+    private ItemStack guide() {
+        String[] pages = {
+                "Welcome to CaneSell!\n\nHold this book to get your first 10K $.\n(Once per player)",
+                "CURRENT META\n\nSugar Cane\n" + money(price(Items.SUGAR_CANE))
+                        + " each\n\nBuild a farm and sell it!",
+                "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things",
+                "SELLING\n\n/sell - sell menu\n/sell hand\n/sell all\n/worth - item value\n/sellprices",
+                "SELL MULTI\n\n/sellmulti\n\n+0.1 per 10,000 items sold per category. Max x3.0.",
+                "SPAWNERS\n\nBuy in /shop. Right click to collect items and XP.",
+                "STAR TOOLS\n\nBuy in /shop. They last 48 hours."
+        };
+        List<Filterable<Component>> content = new ArrayList<>();
+        for (String page : pages) content.add(Filterable.passThrough(Component.literal(page)));
+        ItemStack s = new ItemStack(Items.WRITTEN_BOOK);
+        s.set(DataComponents.WRITTEN_BOOK_CONTENT,
+                new WrittenBookContent(Filterable.passThrough("CaneSell Guide"), "CaneSell", 0, content, true));
+        CompoundTag tag = new CompoundTag();
+        tag.putString("canesell_book", "guide");
+        s.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        return s;
+    }
+
     // ---------- Preis unter dem Item-Namen ----------
 
     private static boolean labeled(ItemStack s) {
         ItemLore lore = s.get(DataComponents.LORE);
-        return lore != null && lore.lines().size() == 1 && lore.lines().get(0).getString().startsWith("Wert: ");
+        if (lore == null || lore.lines().size() != 1) return false;
+        String line = lore.lines().get(0).getString();
+        return line.startsWith("Wert: ") || line.matches("[0-9.,]+[KMB]? \\$");
     }
 
     // Kopie ohne die eigene Preiszeile
@@ -1194,8 +1246,8 @@ public class CaneSell implements ModInitializer {
                 continue;
             }
             // Nur der Stückpreis, damit gleiche Items stapelbar bleiben
-            ItemLore lore = new ItemLore(List.of(Component.literal("Wert: " + money(price(s.getItem()))
-                    + " pro Stück").withStyle(ChatFormatting.GREEN)));
+            ItemLore lore = new ItemLore(List.of(Component.literal(money(price(s.getItem())))
+                    .withStyle(ChatFormatting.GREEN)));
             if (lore.equals(s.get(DataComponents.LORE))) continue;
             s.set(DataComponents.LORE, lore);
             // Frisch aufgesammelte Items auf vorhandene Stapel legen
@@ -1232,11 +1284,19 @@ public class CaneSell implements ModInitializer {
 
     private void tick(MinecraftServer server) {
         if (++ticks % 5 == 0) {
-            for (ServerPlayer p : server.getPlayerList().getPlayers()) labelItems(p);
+            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                welcome(p);
+                labelItems(p);
+            }
         }
         if (ticks % 20 != 0) return;
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             updateTools(p);
+            ItemStack held = p.getMainHandItem();
+            if (held.getCount() > 1 && sellable(held)) {
+                p.connection.send(new ClientboundSetActionBarTextPacket(Component.literal(
+                        held.getCount() + "x = " + money(price(held.getItem()) * held.getCount()))));
+            }
         }
         for (var level : server.getAllLevels()) {
             for (Spawner s : spawner.liste.values()) {
@@ -1256,7 +1316,7 @@ public class CaneSell implements ModInitializer {
                 p.connection.send(new ClientboundSetDisplayObjectivePacket(DisplaySlot.SIDEBAR, o));
             }
             p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 0,
-                    Optional.of(Component.literal("Geld: " + money(konto(p).geld))),
+                    Optional.of(Component.literal("Money: " + money(konto(p).geld))),
                     Optional.of(BlankFormat.INSTANCE)));
         }
     }
@@ -1275,7 +1335,7 @@ public class CaneSell implements ModInitializer {
             Files.writeString(tmp, gson.toJson(value));
             Files.move(tmp, dir.resolve(file), StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
-            System.err.println("CaneSell: Speichern fehlgeschlagen: " + e.getMessage());
+            System.err.println("CaneSell: saving failed: " + e.getMessage());
         }
     }
 
@@ -1285,7 +1345,7 @@ public class CaneSell implements ModInitializer {
         if (v >= 1_000_000_000) { v /= 1_000_000_000; unit = "B"; }
         else if (v >= 1_000_000) { v /= 1_000_000; unit = "M"; }
         else if (v >= 1_000) { v /= 1_000; unit = "K"; }
-        DecimalFormat format = new DecimalFormat("0.##", DecimalFormatSymbols.getInstance(Locale.GERMANY));
+        DecimalFormat format = new DecimalFormat("0.##", DecimalFormatSymbols.getInstance(Locale.US));
         format.setRoundingMode(RoundingMode.DOWN);
         return format.format(BigDecimal.valueOf(v)) + unit + " $";
     }
