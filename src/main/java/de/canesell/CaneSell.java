@@ -161,7 +161,16 @@ public class CaneSell implements ModInitializer {
                                     c.getSource().getOnlinePlayerNames(), builder))
                             .then(Commands.argument("amount", DoubleArgumentType.doubleArg(1, 1e12))
                                     .executes(this::pay))));
-            dispatcher.register(Commands.literal("daily").executes(this::daily));
+            dispatcher.register(Commands.literal("daily").executes(c -> {
+                openDaily(c.getSource().getPlayerOrException(), -1);
+                return 1;
+            }));
+            for (String name : List.of("updates", "update")) {
+                dispatcher.register(Commands.literal(name).executes(c -> {
+                    openUpdates(c.getSource().getPlayerOrException());
+                    return 1;
+                }));
+            }
             dispatcher.register(Commands.literal("shop").executes(c -> {
                 openShop(c.getSource().getPlayerOrException(), "start");
                 return 1;
@@ -1218,15 +1227,14 @@ public class CaneSell implements ModInitializer {
     }
 
     // Alle 24 Stunden eine Belohnung. Der Fortschritt zählt Abholungen und verfällt nicht.
-    private int daily(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
-        ServerPlayer p = c.getSource().getPlayerOrException();
+    private void claim(ServerPlayer p) {
         Konto k = konto(p);
         long day = 24L * 60 * 60 * 1000;
         long since = System.currentTimeMillis() - k.daily;
         if (since < day) {
             long minutes = (day - since) / 60_000;
             msg(p, "Next daily reward in " + minutes / 60 + "h " + minutes % 60 + "min");
-            return 0;
+            return;
         }
         k.streak++;
         k.daily = System.currentTimeMillis();
@@ -1236,7 +1244,6 @@ public class CaneSell implements ModInitializer {
         int next = Math.min(365, (d / 30 + 1) * 30);
         p.sendSystemMessage(Component.literal("✓ Day " + d + ": " + reward).withStyle(ChatFormatting.GREEN));
         if (next > d) msg(p, "Next big reward on day " + next);
-        return 1;
     }
 
     private String reward(ServerPlayer p, Konto k, int d) {
@@ -1293,6 +1300,104 @@ public class CaneSell implements ModInitializer {
         return amount + "x " + new ItemStack(item).getHoverName().getString();
     }
 
+    // ---------- Daily-Menü ----------
+
+    record Vorschau(Item icon, String text) {}
+
+    // Muss zur Reihenfolge in reward() passen
+    private static Vorschau preview(int d) {
+        if (d == 365) return new Vorschau(Items.BEACON, "5M $, 4x Netherite Block, Beacon");
+        if (d % 30 == 0) {
+            int month = d / 30;
+            if (month % 2 == 1) {
+                Typ t = TYPEN.get(List.copyOf(TYPEN.keySet()).get(month / 2 % TYPEN.size()));
+                return new Vorschau(Items.SPAWNER, t.name() + "-Spawner");
+            }
+            Tool t = TOOLS.get(List.copyOf(TOOLS.keySet()).get((month / 2 - 1) % TOOLS.size()));
+            return new Vorschau(t.item(), t.name() + " (48 hours)");
+        }
+        if (d % 100 == 0) return new Vorschau(Items.NETHERITE_INGOT, "4x Netherite Ingot");
+        if (d % 7 == 0) return new Vorschau(Items.NETHER_STAR, "Jackpot: 2M $, Spawner or Star Tool");
+        return switch (d % 6) {
+            case 1 -> new Vorschau(Items.IRON_INGOT, "32x Iron Ingot");
+            case 3 -> new Vorschau(Items.GOLDEN_CARROT, "32x Golden Carrot");
+            case 4 -> new Vorschau(Items.DIAMOND, "3x Diamond");
+            case 5 -> new Vorschau(Items.GOLDEN_APPLE, "4x Golden Apple");
+            default -> new Vorschau(Items.EMERALD, money(5_000 + 2_000 * (d / 30)));
+        };
+    }
+
+    // page -1 = Seite mit dem nächsten Tag
+    private void openDaily(ServerPlayer p, int page) {
+        Konto k = konto(p);
+        int done = k.streak % 365;
+        boolean ready = System.currentTimeMillis() - k.daily >= 24L * 60 * 60 * 1000;
+        int current = page < 0 ? done / 45 : page;
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        for (int i = 0; i < 45 && current * 45 + i < 365; i++) {
+            int d = current * 45 + i + 1;
+            Vorschau v = preview(d);
+            boolean today = d == done + 1;
+            String status = d <= done ? "Claimed" : today ? (ready ? "Click to claim!" : "Next reward, come back later")
+                    : "Locked";
+            ItemStack s = icon(v.icon(), "Day " + d, v.text(), status);
+            if (today && ready) {
+                s.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+                clicks.put(i, () -> {
+                    claim(p);
+                    openDaily(p, current);
+                });
+            }
+            box.setItem(i, s);
+        }
+        if (current > 0) {
+            box.setItem(45, icon(Items.ARROW, "Back"));
+            clicks.put(45, () -> openDaily(p, current - 1));
+        }
+        if (current < 8) {
+            box.setItem(53, icon(Items.ARROW, "Next"));
+            clicks.put(53, () -> openDaily(p, current + 1));
+        }
+        openInfo(p, box, "Daily Rewards " + (current + 1) + "/9", clicks);
+    }
+
+    // ---------- Updates ----------
+
+    record Update(String name, Item icon, List<String> changes) {}
+
+    private static final List<Update> UPDATES = List.of(
+            new Update("Economy", Items.EMERALD, List.of("Money and /money", "/sell with sell multipliers",
+                    "/sellprices and /baltop")),
+            new Update("Shop", Items.CHEST, List.of("/shop for food, redstone and eggs",
+                    "Confirm before buying")),
+            new Update("Spawners", Items.SPAWNER, List.of("7 custom spawners", "1-3 items per drop",
+                    "Collect items and XP")),
+            new Update("Star Tools", Items.NETHERITE_PICKAXE, List.of("Pickaxe, Shovel, Axe",
+                    "Bucket and Sell-Axe", "Each lasts 48 hours")),
+            new Update("New Design", Items.GREEN_DYE, List.of("Green menus", "Prices below item names",
+                    "Guide book with 10K $ bonus")),
+            new Update("Rewards", Items.NETHER_STAR, List.of("/pay", "/daily with 365 days",
+                    "Weekly jackpot", "/updates")));
+
+    private void openUpdates(ServerPlayer p) {
+        SimpleContainer box = new SimpleContainer(27);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        for (int i = 0; i < UPDATES.size(); i++) {
+            Update u = UPDATES.get(i);
+            box.setItem(10 + i, icon(u.icon(), "Update " + (i + 1) + ": " + u.name(), "Click for details"));
+            clicks.put(10 + i, () -> openUpdate(p, u));
+        }
+        openInfo(p, box, "Updates", clicks);
+    }
+
+    private void openUpdate(ServerPlayer p, Update u) {
+        SimpleContainer box = new SimpleContainer(27);
+        for (int i = 0; i < u.changes().size(); i++) box.setItem(11 + i, icon(Items.PAPER, u.changes().get(i)));
+        box.setItem(22, icon(Items.ARROW, "Back"));
+        openInfo(p, box, u.name(), Map.of(22, () -> openUpdates(p)));
+    }
+
     // ---------- Willkommensbuch ----------
 
     private static boolean isGuide(ItemStack s) {
@@ -1321,7 +1426,7 @@ public class CaneSell implements ModInitializer {
                 "Welcome to CaneSell!\n\nHold this book to get your first 10K $.\n(Once per player)",
                 "CURRENT META\n\nSugar Cane\n" + money(price(Items.SUGAR_CANE))
                         + " each\n\nBuild a farm and sell it!",
-                "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things\n/pay name amount\n/daily - reward",
+                "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things\n/pay name amount\n/daily - rewards\n/updates",
                 "SELLING\n\n/sell - sell menu\n/sell hand\n/sell all\n/worth - item value\n/sellprices",
                 "SELL MULTI\n\n/sellmulti\n\n+0.1 per 10,000 items sold per category. Max x3.0.",
                 "SPAWNERS\n\nBuy in /shop. Right click to collect items and XP.",
