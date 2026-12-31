@@ -201,10 +201,10 @@ public class CaneSell implements ModInitializer {
                 openShop(c.getSource().getPlayerOrException(), "start");
                 return 1;
             }));
-            // /caneadmin preis <item> <betrag>, Betrag 0 = nicht verkaufbar
-            dispatcher.register(Commands.literal("caneadmin")
+            // /schmoggiadmin preis <item> <betrag>, Betrag 0 = nicht verkaufbar
+            dispatcher.register(Commands.literal("schmoggiadmin")
                     .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
-                    .executes(c -> reply(c, "/caneadmin price <item> <amount> (0 removes) | shop <item> <amount> | reload | reset"))
+                    .executes(c -> reply(c, "/schmoggiadmin price <item> <amount> (0 removes) | shop <item> <amount> | reload | reset"))
                     .then(Commands.literal("price")
                             .then(Commands.argument("item", StringArgumentType.word())
                                     .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e9))
@@ -1775,7 +1775,7 @@ public class CaneSell implements ModInitializer {
 
     private ItemStack guide() {
         String[] pages = {
-                "Welcome to CaneSell!\n\nHold this book to get your first 10K $.\n(Once per player)",
+                "Welcome to SchmoggiSMP!\n\nHold this book to get your first 10K $.\n(Once per player)",
                 "CURRENT META\n\nSugar Cane\n" + money(price(Items.SUGAR_CANE))
                         + " each\n\nBuild a farm and sell it!",
                 "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things\n/pay name amount\n/daily - rewards\n/updates\n/afk - earn coins\n/crates",
@@ -1788,7 +1788,7 @@ public class CaneSell implements ModInitializer {
         for (String page : pages) content.add(Filterable.passThrough(Component.literal(page)));
         ItemStack s = new ItemStack(Items.WRITTEN_BOOK);
         s.set(DataComponents.WRITTEN_BOOK_CONTENT,
-                new WrittenBookContent(Filterable.passThrough("CaneSell Guide"), "CaneSell", 0, content, true));
+                new WrittenBookContent(Filterable.passThrough("SchmoggiSMP Guide"), "SchmoggiSMP", 0, content, true));
         CompoundTag tag = new CompoundTag();
         tag.putString("canesell_book", "guide");
         s.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
@@ -1932,7 +1932,7 @@ public class CaneSell implements ModInitializer {
             }
         }
         Objective o = new Objective(new Scoreboard(), "canesell", ObjectiveCriteria.DUMMY,
-                Component.literal("CaneSell").withStyle(ChatFormatting.GREEN),
+                Component.literal("SchmoggiSMP").withStyle(ChatFormatting.GREEN),
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             if (hud.add(p.connection)) {
