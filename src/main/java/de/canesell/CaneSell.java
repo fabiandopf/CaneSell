@@ -72,6 +72,7 @@ import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.minecraft.world.phys.Vec3;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.stats.Stats;
@@ -590,115 +591,100 @@ public class CaneSell implements ModInitializer {
         return s;
     }
 
+    // Alle Shop-Seiten nutzen dasselbe 54er-Fenster, so bleibt der Cursor stehen
     private void openShop(ServerPlayer p, String page) {
         SimpleContainer box = new SimpleContainer(54);
-        Map<Integer, Item> offers = new HashMap<>();
-        Map<Integer, String> links = new HashMap<>();
+        Map<Integer, Runnable> clicks = new HashMap<>();
         if (page.equals("start")) {
-            box.setItem(20, icon(Items.BREAD, "Food"));
-            links.put(20, "essen");
-            box.setItem(22, icon(Items.REDSTONE, "Redstone"));
-            links.put(22, "redstone");
-            box.setItem(24, icon(Items.VILLAGER_SPAWN_EGG, "Spawn Eggs"));
-            links.put(24, "eier");
-            box.setItem(30, icon(Items.SPAWNER, "Spawner"));
-            links.put(30, "spawner");
-            box.setItem(32, icon(Items.NETHER_STAR, "Star-Tools"));
-            links.put(32, "tools");
-        } else if (page.equals("tools")) {
-            int slot = 11;
-            for (var e : TOOLS.entrySet()) {
-                box.setItem(slot, icon(e.getValue().item(), e.getValue().name(), e.getValue().info(),
-                        "Price: " + money(toolPrice(e.getKey())), "Lasts 48 hours"));
-                links.put(slot++, "tool:" + e.getKey());
+            String[][] links = {{"essen", "Food"}, {"redstone", "Redstone"}, {"eier", "Spawn Eggs"},
+                    {"spawner", "Spawners"}, {"tools", "Star Tools"}};
+            Item[] icons = {Items.BREAD, Items.REDSTONE, Items.VILLAGER_SPAWN_EGG, Items.SPAWNER,
+                    Items.NETHER_STAR};
+            int[] slots = {20, 22, 24, 30, 32};
+            for (int i = 0; i < links.length; i++) {
+                String target = links[i][0];
+                box.setItem(slots[i], icon(icons[i], links[i][1]));
+                clicks.put(slots[i], () -> openShop(p, target));
             }
-            box.setItem(49, icon(Items.ARROW, "Back"));
-            links.put(49, "start");
-        } else if (page.equals("spawner")) {
-            int slot = 10;
-            for (var e : TYPEN.entrySet()) {
-                box.setItem(slot, icon(e.getValue().icon(), e.getValue().name() + "-Spawner",
-                        "Price: " + money(spawnerPrice(e.getKey())), "Click: buy 1"));
-                links.put(slot++, "buy:" + e.getKey());
-            }
-            box.setItem(49, icon(Items.ARROW, "Back"));
-            links.put(49, "start");
         } else {
-            int slot = 0;
-            for (Item item : BuiltInRegistries.ITEM) {
-                Double value = buyPrice(item);
-                if (value == null || !shopCategory(item).equals(page) || slot >= 45) continue;
-                box.setItem(slot, icon(item, null, "Price: " + money(value),
-                        "Left click: 1x | Right click: 16x"));
-                offers.put(slot++, item);
+            if (page.equals("tools")) {
+                int slot = 11;
+                for (var e : TOOLS.entrySet()) {
+                    Tool t = e.getValue();
+                    String type = e.getKey();
+                    double value = toolPrice(type);
+                    box.setItem(slot, icon(t.item(), t.name(), t.info(), "Price: " + money(value),
+                            "Lasts 48 hours"));
+                    clicks.put(slot++, () -> choose(p, t.item(), t.name(), value, page, 0, 64, amount -> {
+                        if (affordable(p, value * amount)) for (int i = 0; i < amount; i++) buyTool(p, type);
+                    }));
+                }
+            } else if (page.equals("spawner")) {
+                int slot = 10;
+                for (var e : TYPEN.entrySet()) {
+                    Typ t = e.getValue();
+                    String type = e.getKey();
+                    double value = spawnerPrice(type);
+                    String name = t.name() + "-Spawner";
+                    box.setItem(slot, icon(t.icon(), name, "Price: " + money(value)));
+                    clicks.put(slot++, () -> choose(p, t.icon(), name, value, page, 0, 64, amount -> {
+                        if (affordable(p, value * amount)) for (int i = 0; i < amount; i++) buySpawner(p, type);
+                    }));
+                }
+            } else {
+                int slot = 0;
+                for (Item item : BuiltInRegistries.ITEM) {
+                    Double value = buyPrice(item);
+                    if (value == null || !shopCategory(item).equals(page) || slot >= 45) continue;
+                    String name = new ItemStack(item).getHoverName().getString();
+                    box.setItem(slot, icon(item, null, "Price: " + money(value)));
+                    clicks.put(slot++, () -> choose(p, item, name, value, page, 0, 2304,
+                            amount -> buy(p, item, amount)));
+                }
             }
             box.setItem(49, icon(Items.ARROW, "Back"));
-            links.put(49, "start");
+            clicks.put(49, () -> openShop(p, "start"));
         }
-        frame(box);
-        if (p.containerMenu instanceof ShopMenu open) {
-            refill(open.getContainer(), box);
-            open.offers = offers;
-            open.links = links;
-            return;
-        }
-        p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new ShopMenu(syncId, inv, box, offers, links),
-                title("Shop", 6)));
+        openInfo(p, box, "Shop", clicks);
     }
 
-    private class ShopMenu extends ChestMenu {
-        private Map<Integer, Item> offers;
-        private Map<Integer, String> links;
+    private boolean affordable(ServerPlayer p, double total) {
+        if (konto(p).geld >= total) return true;
+        p.sendSystemMessage(Component.literal("Not enough money: " + money(total) + " needed.")
+                .withStyle(ChatFormatting.RED));
+        return false;
+    }
 
-        ShopMenu(int syncId, Inventory inv, SimpleContainer box,
-                 Map<Integer, Item> offers, Map<Integer, String> links) {
-            super(MenuType.GENERIC_9x6, syncId, inv, box, 6);
-            this.offers = offers;
-            this.links = links;
+    // Menge wählen: +1, +10, +64, dann bestätigen oder abbrechen
+    private void choose(ServerPlayer p, Item item, String name, double value, String page, int amount,
+                        int max, IntConsumer purchase) {
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        box.setItem(13, icon(item, name, "Amount: " + amount, "Total: " + money(value * amount)));
+        int[] steps = {1, 10, 64};
+        for (int i = 0; i < steps.length; i++) {
+            int step = steps[i];
+            int slot = 29 + i * 2;
+            box.setItem(slot, icon(Items.PAPER, "+" + step));
+            clicks.put(slot, () -> choose(p, item, name, value, page, Math.min(max, amount + step),
+                    max, purchase));
         }
-
-        @Override
-        public void clicked(int slot, int button, ContainerInput input, Player player) {
-            sendAllDataToRemote();
-            if (!(player instanceof ServerPlayer p)) return;
-            if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
-            if (links.containsKey(slot)) {
-                String page = links.get(slot);
-                p.level().getServer().execute(() -> {
-                    if (page.startsWith("tool:")) {
-                        String type = page.substring(5);
-                        Tool t = TOOLS.get(type);
-                        confirm(p, t.item(), t.name(), toolPrice(type), "tools", () -> buyTool(p, type));
-                    } else if (page.startsWith("buy:")) {
-                        String type = page.substring(4);
-                        Typ t = TYPEN.get(type);
-                        confirm(p, t.icon(), t.name() + "-Spawner", spawnerPrice(type), "spawner",
-                                () -> buySpawner(p, type));
-                    } else {
-                        openShop(p, page);
-                    }
-                });
-            } else if (offers.containsKey(slot)) {
-                Item item = offers.get(slot);
-                Double value = buyPrice(item);
-                if (value == null) return;
-                int amount = button == 1 && !id(item).endsWith("spawn_egg") ? 16 : 1;
-                String name = amount + "x " + new ItemStack(item).getHoverName().getString();
-                p.level().getServer().execute(() -> confirm(p, item, name, value * amount,
-                        shopCategory(item), () -> buy(p, item, amount)));
-            }
-        }
-
-        @Override
-        public ItemStack quickMoveStack(Player player, int slot) {
-            return ItemStack.EMPTY;
-        }
+        box.setItem(40, icon(Items.BARRIER, "Reset amount"));
+        clicks.put(40, () -> choose(p, item, name, value, page, 0, max, purchase));
+        box.setItem(48, icon(Items.EMERALD_BLOCK, "Confirm", amount + "x for " + money(value * amount)));
+        clicks.put(48, () -> {
+            if (amount == 0) return;
+            purchase.accept(amount);
+            openShop(p, page);
+        });
+        box.setItem(50, icon(Items.REDSTONE_BLOCK, "Cancel"));
+        clicks.put(50, () -> openShop(p, page));
+        openInfo(p, box, "Shop", clicks);
     }
 
     private void buy(ServerPlayer p, Item item, int amount) {
         Double value = buyPrice(item);
         if (value == null) return;
-        if (id(item).endsWith("spawn_egg")) amount = 1;
         double total = Math.round(value * amount * 100) / 100.0;
         Konto k = konto(p);
         if (k.geld < total) {
@@ -1212,19 +1198,6 @@ public class CaneSell implements ModInitializer {
         }
         box.setItem(49, icon(Items.ARROW, page == 0 ? "Ranks 6-10" : "Ranks 1-5"));
         openInfo(p, box, "Baltop", Map.of(49, () -> openBaltop(p, 1 - page)));
-    }
-
-    private void confirm(ServerPlayer p, Item item, String name, double value, String page, Runnable purchase) {
-        SimpleContainer box = new SimpleContainer(27);
-        box.setItem(11, icon(Items.EMERALD_BLOCK, "Confirm"));
-        box.setItem(13, icon(item, name, "Price: " + money(value)));
-        box.setItem(15, icon(Items.REDSTONE_BLOCK, "Cancel"));
-        openInfo(p, box, "Confirm purchase?", Map.of(
-                11, () -> {
-                    purchase.run();
-                    openShop(p, page);
-                },
-                15, () -> openShop(p, page)));
     }
 
     private void openInfo(ServerPlayer p, SimpleContainer box, String title, Map<Integer, Runnable> clicks) {
@@ -1846,7 +1819,7 @@ public class CaneSell implements ModInitializer {
     // Kisten usw. beschriften, bevor etwas herausgenommen wird (eigene Menüs ausgenommen)
     private void labelMenu(ServerPlayer p) {
         var menu = p.containerMenu;
-        if (menu instanceof InfoMenu || menu instanceof ShopMenu || menu instanceof PriceMenu
+        if (menu instanceof InfoMenu || menu instanceof PriceMenu
                 || menu instanceof SpinMenu || menu instanceof SpawnerMenu) return;
         for (var slot : menu.slots) {
             ItemStack s = slot.getItem();
