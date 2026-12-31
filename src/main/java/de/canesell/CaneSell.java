@@ -87,6 +87,9 @@ import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
 import net.minecraft.world.entity.projectile.FireworkRocketEntity;
 import net.minecraft.world.item.component.FireworkExplosion;
 import net.minecraft.world.item.component.Fireworks;
+import net.minecraft.network.protocol.game.ClientboundClearTitlesPacket;
+import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -509,7 +512,15 @@ public class CaneSell implements ModInitializer {
             p.sendSystemMessage(Component.literal("Nothing sold.").withStyle(ChatFormatting.RED));
             return;
         }
-        counts.forEach((cat, n) -> k.verkauft.merge(cat, n, Long::sum));
+        counts.forEach((cat, n) -> {
+            long before = k.verkauft.getOrDefault(cat, 0L);
+            if (multi(before + n) > multi(before)) {
+                levelUps.put(p.getUUID(), new LevelUp(String.format(Locale.US, "%s is now x%.1f",
+                        NAMEN[KATEGORIEN.indexOf(cat)], multi(before + n))));
+                sound(p, "minecraft:ui.toast.challenge_complete");
+            }
+            k.verkauft.merge(cat, n, Long::sum);
+        });
         total = Math.round(total * 100) / 100.0;
         k.geld = Math.round((k.geld + total) * 100) / 100.0;
         save("data.json", daten);
@@ -568,7 +579,7 @@ public class CaneSell implements ModInitializer {
             sendAllDataToRemote();
             if (player instanceof ServerPlayer p && (slot == 45 || slot == 53)) {
                 int next = slot == 45 ? page - 1 : page + 1;
-                p.level().getServer().execute(() -> openPrices(p, next));
+                later.add(() -> openPrices(p, next));
             }
         }
 
@@ -981,7 +992,7 @@ public class CaneSell implements ModInitializer {
                 }
             }
             save("spawner.json", spawner);
-            p.level().getServer().execute(() -> openSpawner(p, s));
+            later.add(() -> openSpawner(p, s));
         }
 
         @Override
@@ -1286,7 +1297,7 @@ public class CaneSell implements ModInitializer {
             if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
             used = true; // jeder Knopf zählt nur einmal, keine Doppelkäufe
             Runnable action = clicks.get(slot);
-            p.level().getServer().execute(() -> {
+            later.add(() -> {
                 action.run();
                 used = false;
             });
@@ -1801,6 +1812,44 @@ public class CaneSell implements ModInitializer {
         openInfo(p, box, u.name(), Map.of(22, () -> openUpdates(p)));
     }
 
+    // ---------- Sellmulti-Aufstieg ----------
+
+    static class LevelUp {
+        final String text;
+        int ticks;
+
+        LevelUp(String text) {
+            this.text = text;
+        }
+    }
+
+    private final Map<UUID, LevelUp> levelUps = new HashMap<>();
+
+    // 3 Sekunden: Sterne wachsen, Farben wechseln
+    private void tickLevelUps(MinecraftServer server) {
+        for (UUID uuid : new ArrayList<>(levelUps.keySet())) {
+            ServerPlayer p = server.getPlayerList().getPlayer(uuid);
+            LevelUp up = levelUps.get(uuid);
+            if (p == null || up.ticks >= 60) {
+                if (p != null) p.connection.send(new ClientboundClearTitlesPacket(true));
+                levelUps.remove(uuid);
+                continue;
+            }
+            if (up.ticks % 4 == 0) {
+                ChatFormatting[] colors = {ChatFormatting.GREEN, ChatFormatting.YELLOW, ChatFormatting.GOLD,
+                        ChatFormatting.AQUA};
+                String stars = "★".repeat(Math.min(3, 1 + up.ticks / 8));
+                p.connection.send(new ClientboundSetTitlesAnimationPacket(0, 20, 5));
+                p.connection.send(new ClientboundSetSubtitleTextPacket(
+                        Component.literal(up.text).withStyle(ChatFormatting.WHITE)));
+                p.connection.send(new ClientboundSetTitleTextPacket(
+                        Component.literal(stars + " SELL MULTI UP " + stars)
+                                .withStyle(colors[up.ticks / 4 % colors.length], ChatFormatting.BOLD)));
+            }
+            up.ticks++;
+        }
+    }
+
     // ---------- Silvester 2027 ----------
 
     private final Map<UUID, Integer> fireworks = new HashMap<>();
@@ -2059,7 +2108,13 @@ public class CaneSell implements ModInitializer {
 
     // ---------- Geld-Anzeige rechts ----------
 
+    private final List<Runnable> later = new ArrayList<>();
+
     private void tick(MinecraftServer server) {
+        List<Runnable> due = new ArrayList<>(later);
+        later.clear();
+        due.forEach(Runnable::run);
+        tickLevelUps(server);
         tickAfk(server);
         tickFireworks(server);
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
