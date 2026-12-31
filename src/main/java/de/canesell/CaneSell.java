@@ -72,6 +72,10 @@ import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.minecraft.world.phys.Vec3;
 import java.util.function.Consumer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.stats.Stats;
+import net.minecraft.world.item.enchantment.Enchantment;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -126,6 +130,7 @@ public class CaneSell implements ModInitializer {
         }
 
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
+        initLabels();
         initAfk();
         initSpawners();
         initTools();
@@ -725,6 +730,7 @@ public class CaneSell implements ModInitializer {
         long pos;
         long zeit;
         int xp;
+        int xpRest;
         Map<String, Integer> lager = new TreeMap<>();
     }
 
@@ -840,8 +846,12 @@ public class CaneSell implements ModInitializer {
         for (long i = 0; i < due && stored < MAX_LAGER; i++) {
             int n = Math.min(1 + random.nextInt(3), MAX_LAGER - stored);
             s.lager.merge(id(drops.get(random.nextInt(drops.size()))), n, Integer::sum);
-            s.xp += n;
             stored += n;
+            // alle 6 Drops (3 Minuten) ein Level
+            if (++s.xpRest >= 6) {
+                s.xpRest = 0;
+                s.xp++;
+            }
         }
         save("spawner.json", spawner);
     }
@@ -1392,21 +1402,64 @@ public class CaneSell implements ModInitializer {
         });
     }
 
+    record Zauber(ResourceKey<Enchantment> key, int level) {}
+
+    private ItemStack gear(ServerPlayer p, Item item, String name, Zauber... list) {
+        ItemStack s = new ItemStack(item);
+        s.set(DataComponents.CUSTOM_NAME, Component.literal(name).withStyle(ChatFormatting.GOLD));
+        var registry = p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
+        for (Zauber z : list) s.enchant(registry.getOrThrow(z.key()), z.level());
+        return s;
+    }
+
+    private Gewinn gearWin(int chance, Item item, String name, Zauber... list) {
+        return new Gewinn(name, item, chance, p -> give(p, gear(p, item, name, list)));
+    }
+
+    private Gewinn armorWin(int chance, String name, List<Item> set, Zauber... list) {
+        return new Gewinn(name, set.get(1), chance, p -> {
+            for (Item part : set) give(p, gear(p, part, name, list));
+        });
+    }
+
     // Die Chancen jeder Crate ergeben zusammen 100
     private List<Crate> crates() {
+        Zauber unbreaking = new Zauber(Enchantments.UNBREAKING, 3);
+        Zauber mending = new Zauber(Enchantments.MENDING, 1);
+        Zauber efficiency = new Zauber(Enchantments.EFFICIENCY, 5);
+        Zauber protection = new Zauber(Enchantments.PROTECTION, 4);
+        Zauber fortune = new Zauber(Enchantments.FORTUNE, 3);
+        Zauber sharpness = new Zauber(Enchantments.SHARPNESS, 5);
+        Zauber looting = new Zauber(Enchantments.LOOTING, 3);
+        List<Item> diamond = List.of(Items.DIAMOND_HELMET, Items.DIAMOND_CHESTPLATE,
+                Items.DIAMOND_LEGGINGS, Items.DIAMOND_BOOTS);
+        List<Item> netherite = List.of(Items.NETHERITE_HELMET, Items.NETHERITE_CHESTPLATE,
+                Items.NETHERITE_LEGGINGS, Items.NETHERITE_BOOTS);
         return List.of(
-                new Crate("Common Crate", byId("white_shulker_box"), 60, List.of(moneyWin(30, 10_000),
-                        itemWin(25, Items.IRON_INGOT, 32), itemWin(20, Items.GOLDEN_CARROT, 16),
-                        itemWin(15, Items.DIAMOND, 5), moneyWin(8, 50_000), toolWin(2))),
-                new Crate("Rare Crate", byId("blue_shulker_box"), 180, List.of(moneyWin(35, 100_000),
-                        itemWin(25, Items.DIAMOND, 16), itemWin(20, Items.NETHERITE_INGOT, 1),
-                        moneyWin(12, 500_000), spawnerWin(5, 1), toolWin(3))),
-                new Crate("Epic Crate", byId("purple_shulker_box"), 420, List.of(moneyWin(35, 500_000),
-                        itemWin(20, Items.NETHERITE_INGOT, 4), spawnerWin(20, 1), toolWin(20),
-                        moneyWin(5, 2_000_000))),
-                new Crate("Legendary Crate", byId("yellow_shulker_box"), 900, List.of(moneyWin(35, 2_000_000),
-                        spawnerWin(25, 2), toolWin(20), itemWin(10, Items.HEAVY_CORE, 1),
-                        moneyWin(8, 10_000_000), itemWin(2, Items.ELYTRA, 1))));
+                new Crate("Common Crate", byId("white_shulker_box"), 60, List.of(
+                        moneyWin(30, 10_000), moneyWin(10, 50_000),
+                        gearWin(20, Items.DIAMOND_HOE, "Farmer's Hoe", efficiency, unbreaking),
+                        gearWin(18, Items.IRON_PICKAXE, "Lucky Pickaxe", efficiency, fortune),
+                        gearWin(10, Items.IRON_CHESTPLATE, "Guard Plate", protection, unbreaking),
+                        itemWin(10, Items.GOLDEN_APPLE, 8), toolWin(2))),
+                new Crate("Rare Crate", byId("blue_shulker_box"), 180, List.of(
+                        moneyWin(30, 100_000), moneyWin(12, 500_000),
+                        armorWin(18, "Knight Armor", diamond, protection, unbreaking),
+                        gearWin(18, Items.DIAMOND_AXE, "Lumber King", efficiency, sharpness, unbreaking),
+                        gearWin(14, Items.DIAMOND_SWORD, "Hunter Blade", sharpness, looting),
+                        spawnerWin(5, 1), toolWin(3))),
+                new Crate("Epic Crate", byId("purple_shulker_box"), 420, List.of(
+                        moneyWin(30, 500_000), moneyWin(5, 2_000_000),
+                        gearWin(15, Items.NETHERITE_SWORD, "Reaper", sharpness, looting, unbreaking, mending),
+                        gearWin(10, Items.NETHERITE_PICKAXE, "Deep Digger", efficiency, fortune, unbreaking, mending),
+                        itemWin(10, Items.ENCHANTED_GOLDEN_APPLE, 3),
+                        spawnerWin(15, 1), toolWin(15))),
+                new Crate("Legendary Crate", byId("yellow_shulker_box"), 900, List.of(
+                        moneyWin(30, 2_000_000), moneyWin(8, 10_000_000),
+                        armorWin(17, "Emperor Armor", netherite, protection, unbreaking, mending),
+                        gearWin(10, Items.ELYTRA, "Phoenix Wings", unbreaking, mending),
+                        gearWin(5, Items.MACE, "Thunder Mace", unbreaking, mending),
+                        spawnerWin(15, 2), toolWin(15))));
     }
 
     private void openCrates(ServerPlayer p) {
@@ -1786,6 +1839,36 @@ public class CaneSell implements ModInitializer {
         return copy;
     }
 
+    private ItemLore priceLore(ItemStack s) {
+        return new ItemLore(List.of(Component.literal(money(price(s.getItem()))).withStyle(ChatFormatting.GREEN)));
+    }
+
+    // Kisten usw. beschriften, bevor etwas herausgenommen wird (eigene Menüs ausgenommen)
+    private void labelMenu(ServerPlayer p) {
+        var menu = p.containerMenu;
+        if (menu instanceof InfoMenu || menu instanceof ShopMenu || menu instanceof PriceMenu
+                || menu instanceof SpinMenu || menu instanceof SpawnerMenu) return;
+        for (var slot : menu.slots) {
+            ItemStack s = slot.getItem();
+            // Ergebnisfelder (Werkbank usw.) bleiben unverändert
+            if (slot.container == p.getInventory() || !sellable(s) || !slot.mayPlace(s)) continue;
+            ItemLore lore = priceLore(s);
+            if (lore.equals(s.get(DataComponents.LORE))) continue;
+            s.set(DataComponents.LORE, lore);
+            slot.setChanged();
+        }
+    }
+
+    private void initLabels() {
+        ServerEntityEvents.ENTITY_LOAD.register((entity, world) -> {
+            if (entity instanceof ItemEntity drop && sellable(drop.getItem())) {
+                ItemStack s = drop.getItem().copy();
+                s.set(DataComponents.LORE, priceLore(s));
+                drop.setItem(s);
+            }
+        });
+    }
+
     private void labelItems(ServerPlayer p) {
         Inventory inv = p.getInventory();
         for (int i = 0; i < 36; i++) {
@@ -1853,10 +1936,13 @@ public class CaneSell implements ModInitializer {
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             if (p.containerMenu instanceof SpinMenu spin) spin.tick(p);
         }
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            labelMenu(p);
+            labelItems(p);
+        }
         if (++ticks % 5 == 0) {
             for (ServerPlayer p : server.getPlayerList().getPlayers()) {
                 welcome(p);
-                labelItems(p);
             }
         }
         if (ticks % 20 != 0) return;
@@ -1880,10 +1966,14 @@ public class CaneSell implements ModInitializer {
                 p.connection.send(new ClientboundSetObjectivePacket(o, 0));
                 p.connection.send(new ClientboundSetDisplayObjectivePacket(DisplaySlot.SIDEBAR, o));
             }
-            p.connection.send(new ClientboundSetScorePacket("coins", "canesell", 0,
+            p.connection.send(new ClientboundSetScorePacket("coins", "canesell", 1,
                     Optional.of(Component.literal("Coins: " + konto(p).coins)),
                     Optional.of(BlankFormat.INSTANCE)));
-            p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 1,
+            long minutes = p.getStats().getValue(Stats.CUSTOM.get(Stats.PLAY_TIME)) / 1200;
+            p.connection.send(new ClientboundSetScorePacket("zeit", "canesell", 0,
+                    Optional.of(Component.literal("Playtime: " + minutes / 60 + "h " + minutes % 60 + "m")),
+                    Optional.of(BlankFormat.INSTANCE)));
+            p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 2,
                     Optional.of(Component.literal("Money: " + money(konto(p).geld))),
                     Optional.of(BlankFormat.INSTANCE)));
         }
