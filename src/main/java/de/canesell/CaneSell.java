@@ -2154,6 +2154,16 @@ public class CaneSell implements ModInitializer {
 
     // ---------- Geld-Anzeige rechts ----------
 
+    // 45m, 3h 5m, ab 24 Stunden 1d 29m (leere Teile werden weggelassen)
+    private static String playtime(long minutes) {
+        long days = minutes / 1440;
+        long hours = minutes / 60 % 24;
+        String text = "";
+        if (days > 0) text += days + "d ";
+        if (hours > 0) text += hours + "h ";
+        return text + minutes % 60 + "m";
+    }
+
     private static Component sideTitle() {
         Component name = Component.literal("SchmoggiSMP").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD);
         if (!design) return name;
@@ -2214,7 +2224,7 @@ public class CaneSell implements ModInitializer {
             p.connection.send(new ClientboundSetScorePacket("abstand", "canesell", 3,
                     Optional.of(Component.literal(" ")), Optional.of(BlankFormat.INSTANCE)));
             p.connection.send(new ClientboundSetScorePacket("zeit", "canesell", 0,
-                    Optional.of(Component.literal("  " + "Playtime: " + minutes / 60 + "h " + minutes % 60 + "m")),
+                    Optional.of(Component.literal("  Playtime: " + playtime(minutes))),
                     Optional.of(BlankFormat.INSTANCE)));
             p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 2,
                     Optional.of(Component.literal("  " + "Money: " + money(konto(p).geld))),
