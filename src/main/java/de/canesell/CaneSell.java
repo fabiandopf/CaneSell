@@ -1838,24 +1838,50 @@ public class CaneSell implements ModInitializer {
             new Update("AFK Coins", Items.GOLD_NUGGET, List.of("/afk protects you", "1 coin per minute",
                     "/afk again to stop")),
             new Update("Crates", Items.ENDER_CHEST, List.of("4 crates for AFK coins", "Spinning animation",
-                    "/crates")));
+                    "/crates")),
+            new Update("New Year 2027", Items.FIREWORK_ROCKET, List.of("Fireworks and 500K $ gift",
+                    "Souvenir rocket", "Sell multi level-up animation")),
+            new Update("Resource Pack", Items.PAINTING, List.of("Custom green menus",
+                    "Box around money and playtime", "Playtime shown in days")),
+            new Update("TOTCH66", Items.LAPIS_BLOCK, List.of("New shop category",
+                    "Blue building blocks")),
+            new Update("Better Gear", Items.DIAMOND_SWORD, List.of("Special crate gear",
+                    "Tools fully enchanted", "Bigger daily rewards")));
 
     private void openUpdates(ServerPlayer p) {
+        openUpdates(p, 0);
+    }
+
+    // Drei pro Seite, das neueste zuerst
+    private void openUpdates(ServerPlayer p, int page) {
+        int pages = (UPDATES.size() + 2) / 3;
         SimpleContainer box = new SimpleContainer(27);
         Map<Integer, Runnable> clicks = new HashMap<>();
-        for (int i = 0; i < UPDATES.size(); i++) {
-            Update u = UPDATES.get(i);
-            box.setItem(9 + i, icon(u.icon(), "Update " + (i + 1) + ": " + u.name(), "Click for details"));
-            clicks.put(9 + i, () -> openUpdate(p, u));
+        for (int i = 0; i < 3; i++) {
+            int index = UPDATES.size() - 1 - page * 3 - i;
+            if (index < 0) break;
+            Update u = UPDATES.get(index);
+            int slot = 11 + i * 2;
+            box.setItem(slot, icon(u.icon(), "Update " + (index + 1) + ": " + u.name(), "Click for details"));
+            clicks.put(slot, () -> openUpdate(p, u, page));
+        }
+        box.setItem(4, icon(Items.BOOK, "Page " + (page + 1) + " of " + pages));
+        if (page > 0) {
+            box.setItem(18, icon(Items.ARROW, "Newer"));
+            clicks.put(18, () -> openUpdates(p, page - 1));
+        }
+        if (page < pages - 1) {
+            box.setItem(26, icon(Items.ARROW, "Older"));
+            clicks.put(26, () -> openUpdates(p, page + 1));
         }
         openInfo(p, box, "Updates", clicks);
     }
 
-    private void openUpdate(ServerPlayer p, Update u) {
+    private void openUpdate(ServerPlayer p, Update u, int page) {
         SimpleContainer box = new SimpleContainer(27);
         for (int i = 0; i < u.changes().size(); i++) box.setItem(11 + i, icon(Items.PAPER, u.changes().get(i)));
         box.setItem(22, icon(Items.ARROW, "Back"));
-        openInfo(p, box, u.name(), Map.of(22, () -> openUpdates(p)));
+        openInfo(p, box, u.name(), Map.of(22, () -> openUpdates(p, page)));
     }
 
     // ---------- Sellmulti-Aufstieg ----------
