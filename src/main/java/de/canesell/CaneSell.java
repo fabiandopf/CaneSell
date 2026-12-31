@@ -80,6 +80,13 @@ import net.minecraft.world.item.enchantment.Enchantment;
 import net.fabricmc.fabric.api.event.player.PlayerPickItemEvents;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket;
 import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket;
+import it.unimi.dsi.fastutil.ints.IntList;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
+import net.minecraft.world.entity.projectile.FireworkRocketEntity;
+import net.minecraft.world.item.component.FireworkExplosion;
+import net.minecraft.world.item.component.Fireworks;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -96,6 +103,7 @@ public class CaneSell implements ModInitializer {
         double geld;
         boolean book;
         boolean bonus;
+        boolean newYear2027;
         long coins;
         int seenUpdates;
         long daily;
@@ -135,6 +143,7 @@ public class CaneSell implements ModInitializer {
 
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
         initLabels();
+        initKeepsake();
         initAfk();
         initSpawners();
         initTools();
@@ -247,6 +256,10 @@ public class CaneSell implements ModInitializer {
                                                     c.getSource().getOnlinePlayerNames(), builder))
                                             .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
                                                     .executes(c -> adminMoney(c, "set"))))))
+                    .then(Commands.literal("fireworks").executes(c -> {
+                        celebrate(c.getSource().getPlayerOrException());
+                        return 1;
+                    }))
                     .then(Commands.literal("reload").executes(c -> {
                         preise = null;
                         shop = null;
@@ -1788,6 +1801,70 @@ public class CaneSell implements ModInitializer {
         openInfo(p, box, u.name(), Map.of(22, () -> openUpdates(p)));
     }
 
+    // ---------- Silvester 2027 ----------
+
+    private final Map<UUID, Integer> fireworks = new HashMap<>();
+
+    private void celebrate(ServerPlayer p) {
+        fireworks.put(p.getUUID(), 160); // 8 Sekunden Feuerwerk
+        p.connection.send(new ClientboundSetTitleTextPacket(
+                Component.literal("Happy New Year 2027!").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)));
+    }
+
+    private static Fireworks effect(int color, FireworkExplosion.Shape shape) {
+        return new Fireworks(1, List.of(new FireworkExplosion(shape, IntList.of(color), IntList.of(0xFFFFFF),
+                true, true)));
+    }
+
+    private void tickFireworks(MinecraftServer server) {
+        for (UUID uuid : new ArrayList<>(fireworks.keySet())) {
+            ServerPlayer p = server.getPlayerList().getPlayer(uuid);
+            int left = fireworks.get(uuid) - 1;
+            if (p == null || left <= 0) {
+                fireworks.remove(uuid);
+                continue;
+            }
+            fireworks.put(uuid, left);
+            if (left % 8 != 0) continue;
+            int[] colors = {0xFF3030, 0x30FF60, 0x3090FF, 0xFFD700, 0xD040FF};
+            FireworkExplosion.Shape[] shapes = {FireworkExplosion.Shape.LARGE_BALL,
+                    FireworkExplosion.Shape.STAR, FireworkExplosion.Shape.BURST};
+            ItemStack rocket = new ItemStack(Items.FIREWORK_ROCKET);
+            rocket.set(DataComponents.FIREWORKS, effect(colors[random.nextInt(colors.length)],
+                    shapes[random.nextInt(shapes.length)]));
+            // weit genug oben, damit niemand Schaden nimmt
+            p.level().addFreshEntity(new FireworkRocketEntity(p.level(), p.getX() + random.nextInt(9) - 4,
+                    p.getY() + 8, p.getZ() + random.nextInt(9) - 4, rocket));
+        }
+    }
+
+    private static ItemStack keepsake() {
+        ItemStack s = new ItemStack(Items.FIREWORK_ROCKET);
+        s.set(DataComponents.CUSTOM_NAME, Component.literal("New Year's Rocket 2027")
+                .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
+        s.set(DataComponents.LORE, new ItemLore(List.of(
+                Component.literal("A souvenir from the first night of 2027"),
+                Component.literal("You were there. SchmoggiSMP"))));
+        s.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+        CompoundTag tag = new CompoundTag();
+        tag.putString("canesell_keepsake", "2027");
+        s.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        return s;
+    }
+
+    private static boolean isKeepsake(ItemStack s) {
+        CustomData data = s.get(DataComponents.CUSTOM_DATA);
+        return data != null && !data.copyTag().getStringOr("canesell_keepsake", "").isEmpty();
+    }
+
+    // Das Andenken kann nicht aus Versehen abgeschossen werden
+    private void initKeepsake() {
+        UseItemCallback.EVENT.register((player, world, hand) ->
+                isKeepsake(player.getItemInHand(hand)) ? InteractionResult.FAIL : InteractionResult.PASS);
+        UseBlockCallback.EVENT.register((player, world, hand, hit) ->
+                isKeepsake(player.getItemInHand(hand)) ? InteractionResult.FAIL : InteractionResult.PASS);
+    }
+
     // ---------- Willkommensbuch ----------
 
     private static boolean isGuide(ItemStack s) {
@@ -1797,6 +1874,18 @@ public class CaneSell implements ModInitializer {
 
     private void welcome(ServerPlayer p) {
         Konto k = konto(p);
+        // Silvestergeschenk: ab 0 Uhr (deutsche Zeit) bis 7. Januar, einmal pro Spieler
+        LocalDateTime now = LocalDateTime.now(ZoneId.of("Europe/Berlin"));
+        if (!k.newYear2027 && p.tickCount > 60 && !now.isBefore(LocalDateTime.of(2027, 1, 1, 0, 0))
+                && now.isBefore(LocalDateTime.of(2027, 1, 8, 0, 0))) {
+            k.newYear2027 = true;
+            k.geld += 500_000;
+            save("data.json", daten);
+            give(p, keepsake());
+            celebrate(p);
+            p.sendSystemMessage(Component.literal("✓ Happy New Year! You received " + money(500_000)
+                    + " and a souvenir rocket.").withStyle(ChatFormatting.GOLD));
+        }
         // Neues Update: Fenster kurz nach dem Join einmal öffnen
         if (k.seenUpdates < UPDATES.size() && p.tickCount > 60 && p.containerMenu == p.inventoryMenu) {
             k.seenUpdates = UPDATES.size();
@@ -1972,6 +2061,7 @@ public class CaneSell implements ModInitializer {
 
     private void tick(MinecraftServer server) {
         tickAfk(server);
+        tickFireworks(server);
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             if (p.containerMenu instanceof SpinMenu spin) spin.tick(p);
         }
