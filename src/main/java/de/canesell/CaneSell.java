@@ -90,6 +90,9 @@ import net.minecraft.world.item.component.Fireworks;
 import net.minecraft.network.protocol.game.ClientboundClearTitlesPacket;
 import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
+import net.minecraft.core.Holder;
+import net.minecraft.tags.EnchantmentTags;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -1100,6 +1103,12 @@ public class CaneSell implements ModInitializer {
                 msg(p, "Your " + TOOLS.get(tool(s)).name() + " has expired.");
                 inv.setItem(i, ItemStack.EMPTY);
             } else {
+                CompoundTag tag = s.get(DataComponents.CUSTOM_DATA).copyTag();
+                if (tag.getStringOr("canesell_ench", "").isEmpty()) {
+                    enchantFully(p, s);
+                    tag.putString("canesell_ench", "1");
+                    s.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+                }
                 describe(s);
             }
         }
@@ -1157,14 +1166,15 @@ public class CaneSell implements ModInitializer {
             return InteractionResult.SUCCESS;
         }
         if (!p.isShiftKeyDown() || !(type.equals("pickaxe") || type.equals("axe"))) return InteractionResult.PASS;
-        if (s.getEnchantments().isEmpty()) {
-            s.enchant(p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT)
-                    .getOrThrow(Enchantments.SILK_TOUCH), 1);
-            msg(p, "Silk Touch on");
-        } else {
-            s.set(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
-            msg(p, "Silk Touch off");
-        }
+        var registry = p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
+        Holder<Enchantment> silk = registry.getOrThrow(Enchantments.SILK_TOUCH);
+        Holder<Enchantment> fortune = registry.getOrThrow(Enchantments.FORTUNE);
+        boolean on = !s.getEnchantments().keySet().contains(silk);
+        EnchantmentHelper.updateEnchantments(s, list -> {
+            list.removeIf(h -> h.is(Enchantments.SILK_TOUCH) || h.is(Enchantments.FORTUNE));
+            list.set(on ? silk : fortune, on ? 1 : 3);
+        });
+        msg(p, on ? "Silk Touch on" : "Silk Touch off (Fortune III)");
         return InteractionResult.SUCCESS;
     }
 
@@ -1467,7 +1477,26 @@ public class CaneSell implements ModInitializer {
         s.set(DataComponents.CUSTOM_NAME, Component.literal(name).withStyle(ChatFormatting.GOLD));
         var registry = p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
         for (Zauber z : list) s.enchant(registry.getOrThrow(z.key()), z.level());
+        enchantFully(p, s);
         return s;
+    }
+
+    // Alles, was auf das Item passt, auf höchster Stufe (keine Flüche)
+    private void enchantFully(ServerPlayer p, ItemStack s) {
+        var registry = p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
+        List<Holder<Enchantment>> all = new ArrayList<>();
+        // Bei Verzauberungen, die sich ausschließen, gewinnen diese
+        for (var key : List.of(Enchantments.PROTECTION, Enchantments.SHARPNESS, Enchantments.FORTUNE,
+                Enchantments.LOOTING, Enchantments.DENSITY, Enchantments.DEPTH_STRIDER)) {
+            all.add(registry.getOrThrow(key));
+        }
+        registry.listElements().forEach(all::add);
+        for (Holder<Enchantment> h : all) {
+            if (h.is(EnchantmentTags.CURSE) || !h.value().canEnchant(s)) continue;
+            var present = s.getEnchantments().keySet();
+            if (present.contains(h) || !EnchantmentHelper.isEnchantmentCompatible(present, h)) continue;
+            s.enchant(h, h.value().getMaxLevel());
+        }
     }
 
     private Gewinn gearWin(int chance, Item item, String name, Zauber... list) {
@@ -2084,7 +2113,7 @@ public class CaneSell implements ModInitializer {
     }
 
     private static final String PACK_URL = "https://github.com/fabiandopf/CaneSell/raw/main/CaneSell-Pack.zip";
-    private static final String PACK_SHA1 = "e93c900301568fb70087892fd81d412c61328212";
+    private static final String PACK_SHA1 = "f45bd68ed406f87fa82b7603d7e9faab1269a112";
     private static final UUID PACK_ID = UUID.nameUUIDFromBytes(PACK_URL.getBytes());
 
     private void sendPack(ServerPlayer p) {
@@ -2179,14 +2208,16 @@ public class CaneSell implements ModInitializer {
             }
             p.connection.send(new ClientboundSetObjectivePacket(o, 2)); // Titel aktuell halten
             p.connection.send(new ClientboundSetScorePacket("coins", "canesell", 1,
-                    Optional.of(Component.literal(" " + "Coins: " + konto(p).coins)),
+                    Optional.of(Component.literal("  " + "Coins: " + konto(p).coins)),
                     Optional.of(BlankFormat.INSTANCE)));
             long minutes = p.getStats().getValue(Stats.CUSTOM.get(Stats.PLAY_TIME)) / 1200;
+            p.connection.send(new ClientboundSetScorePacket("abstand", "canesell", 3,
+                    Optional.of(Component.literal(" ")), Optional.of(BlankFormat.INSTANCE)));
             p.connection.send(new ClientboundSetScorePacket("zeit", "canesell", 0,
-                    Optional.of(Component.literal(" " + "Playtime: " + minutes / 60 + "h " + minutes % 60 + "m")),
+                    Optional.of(Component.literal("  " + "Playtime: " + minutes / 60 + "h " + minutes % 60 + "m")),
                     Optional.of(BlankFormat.INSTANCE)));
             p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 2,
-                    Optional.of(Component.literal(" " + "Money: " + money(konto(p).geld))),
+                    Optional.of(Component.literal("  " + "Money: " + money(konto(p).geld))),
                     Optional.of(BlankFormat.INSTANCE)));
         }
     }
