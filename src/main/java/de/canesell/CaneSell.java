@@ -22,6 +22,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.numbers.BlankFormat;
+import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetDisplayObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetObjectivePacket;
 import net.minecraft.network.protocol.game.ClientboundSetScorePacket;
@@ -117,6 +118,7 @@ public class CaneSell implements ModInitializer {
     public void onInitialize() {
         try {
             Files.createDirectories(dir);
+            design = Files.exists(dir.resolve("design.on"));
             Path data = dir.resolve("data.json");
             daten = Files.exists(data) ? gson.fromJson(Files.readString(data), Daten.class) : new Daten();
         } catch (IOException e) {
@@ -205,6 +207,16 @@ public class CaneSell implements ModInitializer {
                             .then(Commands.argument("item", StringArgumentType.word())
                                     .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
                                             .executes(this::setShopPrice))))
+                    .then(Commands.literal("design").executes(c -> {
+                        design = !design;
+                        try {
+                            if (design) Files.writeString(dir.resolve("design.on"), "on");
+                            else Files.deleteIfExists(dir.resolve("design.on"));
+                        } catch (IOException e) {
+                            return reply(c, "Could not save: " + e.getMessage());
+                        }
+                        return reply(c, "Custom menu design " + (design ? "on" : "off"));
+                    }))
                     .then(Commands.literal("reload").executes(c -> {
                         preise = null;
                         shop = null;
@@ -355,7 +367,7 @@ public class CaneSell implements ModInitializer {
         ServerPlayer p = c.getSource().getPlayerOrException();
         SimpleContainer box = new SimpleContainer(54);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SellMenu(syncId, inv, box),
-                Component.literal("Sell")));
+                title("Sell", 6)));
         return 1;
     }
 
@@ -470,7 +482,7 @@ public class CaneSell implements ModInitializer {
             return;
         }
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new PriceMenu(syncId, inv, box, current),
-                title("Sell Prices")));
+                title("Sell Prices", 6)));
     }
 
     private static ItemStack button(String name) {
@@ -626,7 +638,7 @@ public class CaneSell implements ModInitializer {
             return;
         }
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new ShopMenu(syncId, inv, box, offers, links),
-                title("Shop")));
+                title("Shop", 6)));
     }
 
     private class ShopMenu extends ChestMenu {
@@ -880,7 +892,7 @@ public class CaneSell implements ModInitializer {
         box.setItem(23, icon(Items.EXPERIENCE_BOTTLE, "Collect XP", s.xp + " levels"));
         frame(box);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SpawnerMenu(syncId, inv, box, s),
-                title(TYPEN.get(s.typ).name() + "-Spawner")));
+                title(TYPEN.get(s.typ).name() + "-Spawner", 3)));
     }
 
     private class SpawnerMenu extends ChestMenu {
@@ -1214,7 +1226,7 @@ public class CaneSell implements ModInitializer {
             return;
         }
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new InfoMenu(syncId, inv, box, rows, clicks),
-                title(title)));
+                title(title, rows)));
     }
 
     // Nichts kann herausgenommen werden, nur Knöpfe reagieren
@@ -1383,16 +1395,16 @@ public class CaneSell implements ModInitializer {
     // Die Chancen jeder Crate ergeben zusammen 100
     private List<Crate> crates() {
         return List.of(
-                new Crate("Common Crate", Items.CHEST, 60, List.of(moneyWin(30, 10_000),
+                new Crate("Common Crate", byId("white_shulker_box"), 60, List.of(moneyWin(30, 10_000),
                         itemWin(25, Items.IRON_INGOT, 32), itemWin(20, Items.GOLDEN_CARROT, 16),
                         itemWin(15, Items.DIAMOND, 5), moneyWin(8, 50_000), toolWin(2))),
-                new Crate("Rare Crate", Items.EMERALD_BLOCK, 180, List.of(moneyWin(35, 100_000),
+                new Crate("Rare Crate", byId("blue_shulker_box"), 180, List.of(moneyWin(35, 100_000),
                         itemWin(25, Items.DIAMOND, 16), itemWin(20, Items.NETHERITE_INGOT, 1),
                         moneyWin(12, 500_000), spawnerWin(5, 1), toolWin(3))),
-                new Crate("Epic Crate", Items.ENDER_CHEST, 420, List.of(moneyWin(35, 500_000),
+                new Crate("Epic Crate", byId("purple_shulker_box"), 420, List.of(moneyWin(35, 500_000),
                         itemWin(20, Items.NETHERITE_INGOT, 4), spawnerWin(20, 1), toolWin(20),
                         moneyWin(5, 2_000_000))),
-                new Crate("Legendary Crate", Items.NETHER_STAR, 900, List.of(moneyWin(35, 2_000_000),
+                new Crate("Legendary Crate", byId("yellow_shulker_box"), 900, List.of(moneyWin(35, 2_000_000),
                         spawnerWin(25, 2), toolWin(20), itemWin(10, Items.HEAVY_CORE, 1),
                         moneyWin(8, 10_000_000), itemWin(2, Items.ELYTRA, 1))));
     }
@@ -1446,7 +1458,7 @@ public class CaneSell implements ModInitializer {
         List<Gewinn> strip = new ArrayList<>();
         for (int i = 0; i < SCHRITTE + 9; i++) strip.add(roll(c));
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SpinMenu(syncId, inv, box, strip),
-                title(c.name())));
+                title(c.name(), 3)));
     }
 
     private static final int SCHRITTE = 35;
@@ -1541,11 +1553,15 @@ public class CaneSell implements ModInitializer {
             msg(p, "You took damage recently. Wait 10 seconds.");
             return;
         }
+        if (!p.onGround()) {
+            msg(p, "Stand on the ground first.");
+            return;
+        }
         Afk a = new Afk();
         a.player = p;
         a.start = p.position();
         afk.put(p.getUUID(), a);
-        p.sendSystemMessage(Component.literal("You are now AFK: protected, 1 coin per minute. Move to stop.")
+        p.sendSystemMessage(Component.literal("You are now AFK: protected, 1 coin per minute. Use /afk again to stop.")
                 .withStyle(ChatFormatting.GREEN));
     }
 
@@ -1560,19 +1576,27 @@ public class CaneSell implements ModInitializer {
             ServerPlayer p = a.player;
             if (!server.getPlayerList().getPlayers().contains(p)) {
                 afk.values().remove(a);
-            } else if (p.position().distanceToSqr(a.start) > 0.25) {
-                endAfk(p);
-            } else if (++a.ticks % 1200 == 0) {
-                konto(p).coins++;
-                save("data.json", daten);
+            } else {
+                if (p.position().distanceToSqr(a.start) > 0.01) p.teleportTo(a.start.x, a.start.y, a.start.z);
+                a.ticks++;
+                if (a.ticks % 1200 == 0) {
+                    konto(p).coins++;
+                    save("data.json", daten);
+                }
+                if (a.ticks % 20 == 0) {
+                    int left = 60 - (a.ticks % 1200) / 20;
+                    String text = a.ticks >= 1200 && a.ticks % 1200 < 60 ? "+1 Coin! You have " + konto(p).coins
+                            : String.format(Locale.US, "AFK | Next coin in %d:%02d", left / 60, left % 60);
+                    p.connection.send(new ClientboundSetActionBarTextPacket(
+                            Component.literal(text).withStyle(ChatFormatting.GREEN)));
+                }
             }
         }
     }
 
-    // Wer AFK ist und etwas tut, beendet damit AFK; die Aktion selbst wird abgebrochen
+    // Solange AFK, sind Angreifen und Benutzen blockiert
     private InteractionResult stopAction(Player player) {
         if (!afk.containsKey(player.getUUID())) return InteractionResult.PASS;
-        endAfk(player);
         return InteractionResult.FAIL;
     }
 
@@ -1672,7 +1696,7 @@ public class CaneSell implements ModInitializer {
             new Update("More Redstone", Items.REDSTONE, List.of("Rails and minecarts", "Slime, TNT and more",
                     "Daily rewards by week")),
             new Update("AFK Coins", Items.GOLD_NUGGET, List.of("/afk protects you", "1 coin per minute",
-                    "Moving ends AFK")),
+                    "/afk again to stop")),
             new Update("Crates", Items.ENDER_CHEST, List.of("4 crates for AFK coins", "Spinning animation",
                     "/crates")));
 
@@ -1795,11 +1819,23 @@ public class CaneSell implements ModInitializer {
         for (int i = 0; i < source.getContainerSize(); i++) target.setItem(i, source.getItem(i));
     }
 
-    private static Component title(String text) {
-        return Component.literal(text).withStyle(ChatFormatting.DARK_GREEN, ChatFormatting.BOLD);
+    private static boolean design; // an, sobald das Resource Pack eingerichtet ist
+
+    // Mit Design wird der Hintergrund als Schriftzeichen aus dem Pack hinter den Titel gezeichnet
+    private static Component title(String text, int rows) {
+        if (!design) return Component.literal(text).withStyle(ChatFormatting.DARK_GREEN, ChatFormatting.BOLD);
+        String glyph = "\uF801" + (rows == 6 ? "\uE002" : "\uE001") + "\uF802";
+        return Component.empty()
+                .append(Component.literal(glyph).withStyle(ChatFormatting.WHITE))
+                .append(Component.literal(text).withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD));
+    }
+
+    private static Item byId(String name) {
+        return BuiltInRegistries.ITEM.stream().filter(i -> id(i).equals(name)).findFirst().orElse(Items.CHEST);
     }
 
     private static void frame(SimpleContainer box) {
+        if (design) return; // der Hintergrund ersetzt die Glasscheiben
         Item pane = BuiltInRegistries.ITEM.stream()
                 .filter(i -> id(i).equals("green_stained_glass_pane")).findFirst().orElse(Items.AIR);
         for (int i = 0; i < box.getContainerSize(); i++) {
