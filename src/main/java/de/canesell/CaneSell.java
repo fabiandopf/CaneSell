@@ -640,12 +640,29 @@ public class CaneSell implements ModInitializer {
         return reply(c, value > 0 ? name + " costs in the shop: " + money(value) : name + " removed from the shop.");
     }
 
+    private static final Set<String> BLAU = blueBlocks();
+
+    private static Set<String> blueBlocks() {
+        Set<String> names = new HashSet<>(List.of("ice", "packed_ice", "blue_ice", "prismarine",
+                "prismarine_bricks", "dark_prismarine", "sea_lantern", "warped_planks", "warped_stem",
+                "warped_stairs", "warped_slab", "soul_lantern", "blue_candle", "blue_bed"));
+        for (String color : List.of("blue", "light_blue", "cyan")) {
+            for (String type : List.of("concrete", "concrete_powder", "wool", "terracotta", "glazed_terracotta",
+                    "stained_glass", "stained_glass_pane", "carpet")) {
+                names.add(color + "_" + type);
+            }
+        }
+        return names;
+    }
+
     private Double buyPrice(Item item) {
         Double value = shop().preise.get(id(item));
+        if (value == null && BLAU.contains(id(item))) value = 200.0;
         return value == null ? null : Math.max(value, price(item) * 4);
     }
 
     private static String shopCategory(Item item) {
+        if (BLAU.contains(id(item))) return "totch";
         if (id(item).endsWith("spawn_egg")) return "eier";
         return new ItemStack(item).has(DataComponents.FOOD) ? "essen" : "redstone";
     }
@@ -665,10 +682,10 @@ public class CaneSell implements ModInitializer {
         Map<Integer, Runnable> clicks = new HashMap<>();
         if (page.equals("start")) {
             String[][] links = {{"essen", "Food"}, {"redstone", "Redstone"}, {"eier", "Spawn Eggs"},
-                    {"spawner", "Spawners"}, {"tools", "Star Tools"}};
+                    {"spawner", "Spawners"}, {"tools", "Star Tools"}, {"totch", "TOTCH66"}};
             Item[] icons = {Items.BREAD, Items.REDSTONE, Items.VILLAGER_SPAWN_EGG, Items.SPAWNER,
-                    Items.NETHER_STAR};
-            int[] slots = {20, 22, 24, 30, 32};
+                    Items.NETHER_STAR, byId("blue_concrete")};
+            int[] slots = {20, 22, 24, 30, 32, 40};
             for (int i = 0; i < links.length; i++) {
                 String target = links[i][0];
                 box.setItem(slots[i], icon(icons[i], links[i][1]));
@@ -2067,7 +2084,7 @@ public class CaneSell implements ModInitializer {
     }
 
     private static final String PACK_URL = "https://github.com/fabiandopf/CaneSell/raw/main/CaneSell-Pack.zip";
-    private static final String PACK_SHA1 = "28b07c02fd534ee38f60c9c752498f6fe2697da9";
+    private static final String PACK_SHA1 = "e93c900301568fb70087892fd81d412c61328212";
     private static final UUID PACK_ID = UUID.nameUUIDFromBytes(PACK_URL.getBytes());
 
     private void sendPack(ServerPlayer p) {
@@ -2108,6 +2125,15 @@ public class CaneSell implements ModInitializer {
 
     // ---------- Geld-Anzeige rechts ----------
 
+    private static Component sideTitle() {
+        Component name = Component.literal("SchmoggiSMP").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD);
+        if (!design) return name;
+        return Component.empty()
+                .append(Component.literal("\uF803\uE003\uF804\uF805").withStyle(ChatFormatting.WHITE))
+                .append(name)
+                .append(Component.literal("\uF806").withStyle(ChatFormatting.WHITE));
+    }
+
     private final List<Runnable> later = new ArrayList<>();
 
     private void tick(MinecraftServer server) {
@@ -2143,7 +2169,7 @@ public class CaneSell implements ModInitializer {
             }
         }
         Objective o = new Objective(new Scoreboard(), "canesell", ObjectiveCriteria.DUMMY,
-                Component.literal("SchmoggiSMP").withStyle(ChatFormatting.GREEN),
+                sideTitle(),
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             if (hud.add(p.connection)) {
@@ -2151,15 +2177,16 @@ public class CaneSell implements ModInitializer {
                 p.connection.send(new ClientboundSetObjectivePacket(o, 0));
                 p.connection.send(new ClientboundSetDisplayObjectivePacket(DisplaySlot.SIDEBAR, o));
             }
+            p.connection.send(new ClientboundSetObjectivePacket(o, 2)); // Titel aktuell halten
             p.connection.send(new ClientboundSetScorePacket("coins", "canesell", 1,
-                    Optional.of(Component.literal("Coins: " + konto(p).coins)),
+                    Optional.of(Component.literal(" " + "Coins: " + konto(p).coins)),
                     Optional.of(BlankFormat.INSTANCE)));
             long minutes = p.getStats().getValue(Stats.CUSTOM.get(Stats.PLAY_TIME)) / 1200;
             p.connection.send(new ClientboundSetScorePacket("zeit", "canesell", 0,
-                    Optional.of(Component.literal("Playtime: " + minutes / 60 + "h " + minutes % 60 + "m")),
+                    Optional.of(Component.literal(" " + "Playtime: " + minutes / 60 + "h " + minutes % 60 + "m")),
                     Optional.of(BlankFormat.INSTANCE)));
             p.connection.send(new ClientboundSetScorePacket("geld", "canesell", 2,
-                    Optional.of(Component.literal("Money: " + money(konto(p).geld))),
+                    Optional.of(Component.literal(" " + "Money: " + money(konto(p).geld))),
                     Optional.of(BlankFormat.INSTANCE)));
         }
     }
