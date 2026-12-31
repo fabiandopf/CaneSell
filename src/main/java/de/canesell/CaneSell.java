@@ -93,6 +93,7 @@ import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
 import net.minecraft.core.Holder;
 import net.minecraft.tags.EnchantmentTags;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.entity.EquipmentSlot;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -109,6 +110,7 @@ public class CaneSell implements ModInitializer {
         double geld;
         boolean book;
         boolean bonus;
+        boolean afk;
         boolean newYear2027;
         long coins;
         int seenUpdates;
@@ -266,6 +268,26 @@ public class CaneSell implements ModInitializer {
                         celebrate(c.getSource().getPlayerOrException());
                         return 1;
                     }))
+                    .then(Commands.literal("rocket")
+                            .executes(c -> giveRocket(c, c.getSource().getPlayerOrException()))
+                            .then(Commands.argument("player", StringArgumentType.word())
+                                    .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                            c.getSource().getOnlinePlayerNames(), builder))
+                                    .executes(c -> giveRocket(c, c.getSource().getServer().getPlayerList()
+                                            .getPlayers().stream()
+                                            .filter(p -> p.getScoreboardName()
+                                                    .equalsIgnoreCase(StringArgumentType.getString(c, "player")))
+                                            .findFirst().orElse(null)))))
+                    .then(Commands.literal("invsee")
+                            .then(Commands.argument("player", StringArgumentType.word())
+                                    .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                            c.getSource().getOnlinePlayerNames(), builder))
+                                    .executes(c -> look(c, false))))
+                    .then(Commands.literal("ec")
+                            .then(Commands.argument("player", StringArgumentType.word())
+                                    .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                            c.getSource().getOnlinePlayerNames(), builder))
+                                    .executes(c -> look(c, true))))
                     .then(Commands.literal("reload").executes(c -> {
                         preise = null;
                         shop = null;
@@ -304,6 +326,32 @@ public class CaneSell implements ModInitializer {
         k.geld = Math.round(result * 100) / 100.0;
         save("data.json", daten);
         return reply(c, k.name + " now has " + money(k.geld));
+    }
+
+    // Inventar oder Enderchest ansehen (Kopie, nichts kann verändert werden)
+    private int look(CommandContext<CommandSourceStack> c, boolean ender) throws CommandSyntaxException {
+        ServerPlayer admin = c.getSource().getPlayerOrException();
+        String name = StringArgumentType.getString(c, "player");
+        ServerPlayer target = c.getSource().getServer().getPlayerList().getPlayers().stream()
+                .filter(p -> p.getScoreboardName().equalsIgnoreCase(name)).findFirst().orElse(null);
+        if (target == null) return reply(c, "Player not online: " + name);
+        int rows = ender ? 3 : 6;
+        SimpleContainer box = new SimpleContainer(rows * 9);
+        if (ender) {
+            for (int i = 0; i < 27; i++) box.setItem(i, target.getEnderChestInventory().getItem(i).copy());
+        } else {
+            Inventory inv = target.getInventory();
+            // oben das Inventar, darunter die Hotbar, ganz unten Rüstung und Zweithand
+            for (int i = 9; i < 36; i++) box.setItem(i - 9, inv.getItem(i).copy());
+            for (int i = 0; i < 9; i++) box.setItem(27 + i, inv.getItem(i).copy());
+            EquipmentSlot[] worn = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS,
+                    EquipmentSlot.FEET, EquipmentSlot.OFFHAND};
+            for (int i = 0; i < worn.length; i++) box.setItem(45 + i, target.getItemBySlot(worn[i]).copy());
+        }
+        String heading = target.getScoreboardName() + (ender ? " - Ender Chest" : " - Inventory");
+        admin.openMenu(new SimpleMenuProvider((syncId, inv, player) ->
+                new InfoMenu(syncId, inv, box, rows, Map.of()), title(heading, rows)));
+        return 1;
     }
 
     private int setPrice(CommandContext<CommandSourceStack> c) {
@@ -661,6 +709,7 @@ public class CaneSell implements ModInitializer {
     private Double buyPrice(Item item) {
         Double value = shop().preise.get(id(item));
         if (value == null && BLAU.contains(id(item))) value = 200.0;
+        if (value == null && id(item).equals("redstone_block")) value = 450.0;
         return value == null ? null : Math.max(value, price(item) * 4);
     }
 
@@ -763,9 +812,9 @@ public class CaneSell implements ModInitializer {
         clicks.put(48, () -> {
             if (amount == 0) return;
             purchase.accept(amount);
-            openShop(p, page);
+            choose(p, item, name, value, page, amount, max, purchase);
         });
-        box.setItem(50, icon(Items.REDSTONE_BLOCK, "Cancel"));
+        box.setItem(50, icon(Items.REDSTONE_BLOCK, "Back"));
         clicks.put(50, () -> openShop(p, page));
         openInfo(p, box, "Shop", clicks);
     }
@@ -1701,12 +1750,16 @@ public class CaneSell implements ModInitializer {
         a.player = p;
         a.start = p.position();
         afk.put(p.getUUID(), a);
+        konto(p).afk = true;
+        save("data.json", daten);
         p.sendSystemMessage(Component.literal("You are now AFK: protected, 1 coin per minute. Use /afk again to stop.")
                 .withStyle(ChatFormatting.GREEN));
     }
 
     private void endAfk(Player player) {
         if (afk.remove(player.getUUID()) != null && player instanceof ServerPlayer p) {
+            konto(p).afk = false;
+            save("data.json", daten);
             msg(p, "You are no longer AFK.");
         }
     }
@@ -1716,6 +1769,9 @@ public class CaneSell implements ModInitializer {
             ServerPlayer p = a.player;
             if (!server.getPlayerList().getPlayers().contains(p)) {
                 afk.values().remove(a);
+                Konto k = daten.spieler.get(p.getStringUUID());
+                if (k != null) k.afk = false;
+                save("data.json", daten);
             } else {
                 if (p.position().distanceToSqr(a.start) > 0.01) p.teleportTo(a.start.x, a.start.y, a.start.z);
                 a.ticks++;
@@ -1954,8 +2010,10 @@ public class CaneSell implements ModInitializer {
             rocket.set(DataComponents.FIREWORKS, effect(colors[random.nextInt(colors.length)],
                     shapes[random.nextInt(shapes.length)]));
             // weit genug oben, damit niemand Schaden nimmt
-            p.level().addFreshEntity(new FireworkRocketEntity(p.level(), p.getX() + random.nextInt(9) - 4,
-                    p.getY() + 8, p.getZ() + random.nextInt(9) - 4, rocket));
+            FireworkRocketEntity entity = new FireworkRocketEntity(p.level(), p.getX() + random.nextInt(9) - 4,
+                    p.getY() + 8, p.getZ() + random.nextInt(9) - 4, rocket);
+            harmless.add(entity);
+            p.level().addFreshEntity(entity);
         }
     }
 
@@ -1978,12 +2036,28 @@ public class CaneSell implements ModInitializer {
         return data != null && !data.copyTag().getStringOr("canesell_keepsake", "").isEmpty();
     }
 
-    // Das Andenken kann nicht aus Versehen abgeschossen werden
+    private final Set<Object> harmless = Collections.newSetFromMap(new WeakHashMap<>());
+
+    // Rechtsklick: Feuerwerk. Die Rakete bleibt erhalten und taugt nicht als Elytra-Antrieb.
+    private InteractionResult useKeepsake(Player player, InteractionHand hand) {
+        if (!isKeepsake(player.getItemInHand(hand))) return InteractionResult.PASS;
+        // läuft schon eins, passiert nichts (Schutz vor Spam)
+        if (player instanceof ServerPlayer p) fireworks.putIfAbsent(p.getUUID(), 40);
+        return InteractionResult.FAIL;
+    }
+
     private void initKeepsake() {
-        UseItemCallback.EVENT.register((player, world, hand) ->
-                isKeepsake(player.getItemInHand(hand)) ? InteractionResult.FAIL : InteractionResult.PASS);
-        UseBlockCallback.EVENT.register((player, world, hand, hit) ->
-                isKeepsake(player.getItemInHand(hand)) ? InteractionResult.FAIL : InteractionResult.PASS);
+        UseItemCallback.EVENT.register((player, world, hand) -> useKeepsake(player, hand));
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> useKeepsake(player, hand));
+        // Unser Feuerwerk macht keinen Schaden
+        ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) ->
+                source.getDirectEntity() == null || !harmless.contains(source.getDirectEntity()));
+    }
+
+    private int giveRocket(CommandContext<CommandSourceStack> c, ServerPlayer target) {
+        if (target == null) return reply(c, "Player not online.");
+        give(target, keepsake());
+        return reply(c, "Gave a New Year rocket to " + target.getScoreboardName());
     }
 
     // ---------- Willkommensbuch ----------
@@ -1995,6 +2069,14 @@ public class CaneSell implements ModInitializer {
 
     private void welcome(ServerPlayer p) {
         Konto k = konto(p);
+        // Nach einem Neustart wieder AFK setzen
+        if (k.afk && !afk.containsKey(p.getUUID()) && p.tickCount > 5) {
+            Afk a = new Afk();
+            a.player = p;
+            a.start = p.position();
+            afk.put(p.getUUID(), a);
+            msg(p, "You are still AFK. Use /afk to stop.");
+        }
         // Silvestergeschenk: ab 0 Uhr (deutsche Zeit) bis 7. Januar, einmal pro Spieler
         LocalDateTime now = LocalDateTime.now(ZoneId.of("Europe/Berlin"));
         if (!k.newYear2027 && p.tickCount > 60 && !now.isBefore(LocalDateTime.of(2027, 1, 1, 0, 0))
