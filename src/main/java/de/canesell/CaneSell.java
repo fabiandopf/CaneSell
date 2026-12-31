@@ -77,6 +77,9 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.stats.Stats;
 import net.minecraft.world.item.enchantment.Enchantment;
+import net.fabricmc.fabric.api.event.player.PlayerPickItemEvents;
+import net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket;
+import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -202,9 +205,10 @@ public class CaneSell implements ModInitializer {
                 return 1;
             }));
             // /schmoggiadmin preis <item> <betrag>, Betrag 0 = nicht verkaufbar
-            dispatcher.register(Commands.literal("schmoggiadmin")
+            for (String adminName : List.of("schmoggiadmin", "smoggyadmin", "admin")) {
+            dispatcher.register(Commands.literal(adminName)
                     .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
-                    .executes(c -> reply(c, "/schmoggiadmin price <item> <amount> (0 removes) | shop <item> <amount> | reload | reset"))
+                    .executes(c -> reply(c, "/schmoggiadmin price <item> <amount> (0 removes) | shop <item> <amount> | money add/remove/set <player> <amount> | design | reload | reset"))
                     .then(Commands.literal("price")
                             .then(Commands.argument("item", StringArgumentType.word())
                                     .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e9))
@@ -221,8 +225,28 @@ public class CaneSell implements ModInitializer {
                         } catch (IOException e) {
                             return reply(c, "Could not save: " + e.getMessage());
                         }
+                        for (ServerPlayer p : c.getSource().getServer().getPlayerList().getPlayers()) sendPack(p);
                         return reply(c, "Custom menu design " + (design ? "on" : "off"));
                     }))
+                    .then(Commands.literal("money")
+                            .then(Commands.literal("add")
+                                    .then(Commands.argument("player", StringArgumentType.word())
+                                            .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                                    c.getSource().getOnlinePlayerNames(), builder))
+                                            .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
+                                                    .executes(c -> adminMoney(c, "add")))))
+                            .then(Commands.literal("remove")
+                                    .then(Commands.argument("player", StringArgumentType.word())
+                                            .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                                    c.getSource().getOnlinePlayerNames(), builder))
+                                            .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
+                                                    .executes(c -> adminMoney(c, "remove")))))
+                            .then(Commands.literal("set")
+                                    .then(Commands.argument("player", StringArgumentType.word())
+                                            .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                                    c.getSource().getOnlinePlayerNames(), builder))
+                                            .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
+                                                    .executes(c -> adminMoney(c, "set"))))))
                     .then(Commands.literal("reload").executes(c -> {
                         preise = null;
                         shop = null;
@@ -235,12 +259,32 @@ public class CaneSell implements ModInitializer {
                         save("shop4.json", shop);
                         return reply(c, "Default prices restored.");
                     })));
+            }
         });
     }
 
     private int reply(CommandContext<CommandSourceStack> c, String text) {
         c.getSource().sendSystemMessage(Component.literal(text));
         return 1;
+    }
+
+    // Geld aus dem Nichts hinzufügen, entfernen oder setzen, auch für Offline-Spieler
+    private int adminMoney(CommandContext<CommandSourceStack> c, String mode) {
+        String name = StringArgumentType.getString(c, "player");
+        double amount = DoubleArgumentType.getDouble(c, "amount");
+        ServerPlayer online = c.getSource().getServer().getPlayerList().getPlayers().stream()
+                .filter(p -> p.getScoreboardName().equalsIgnoreCase(name)).findFirst().orElse(null);
+        Konto k = online != null ? konto(online) : daten.spieler.values().stream()
+                .filter(x -> x.name.equalsIgnoreCase(name)).findFirst().orElse(null);
+        if (k == null) return reply(c, "Unknown player: " + name);
+        double result = switch (mode) {
+            case "add" -> k.geld + amount;
+            case "remove" -> Math.max(0, k.geld - amount);
+            default -> amount;
+        };
+        k.geld = Math.round(result * 100) / 100.0;
+        save("data.json", daten);
+        return reply(c, k.name + " now has " + money(k.geld));
     }
 
     private int setPrice(CommandContext<CommandSourceStack> c) {
@@ -1307,7 +1351,7 @@ public class CaneSell implements ModInitializer {
             give(p, toolItem(type));
             return TOOLS.get(type).name() + " (48 hours)";
         }
-        if (d % 100 == 0) return items(p, Items.NETHERITE_INGOT, 4);
+        if (d % 100 == 0) return items(p, Items.NETHERITE_INGOT, 8);
         if (d % 7 == 0) {
             // Wochenbelohnung per Zufall: 2M, ein Spawner oder ein Star-Tool
             int pick = random.nextInt(3);
@@ -1325,13 +1369,13 @@ public class CaneSell implements ModInitializer {
             return "WEEKLY JACKPOT! " + TOOLS.get(type).name() + " (48 hours)";
         }
         return switch (d % 6) {
-            case 1 -> items(p, Items.IRON_INGOT, 32);
-            case 3 -> items(p, Items.GOLDEN_CARROT, 32);
-            case 4 -> items(p, Items.DIAMOND, 3);
-            case 5 -> items(p, Items.GOLDEN_APPLE, 4);
+            case 1 -> items(p, Items.IRON_INGOT, 64);
+            case 3 -> items(p, Items.EMERALD, 32);
+            case 4 -> items(p, Items.DIAMOND, 12);
+            case 5 -> items(p, Items.NETHERITE_INGOT, 1);
             default -> {
                 // Geld wächst jeden Monat um 2K
-                double amount = 5_000 + 2_000 * (d / 30);
+                double amount = 25_000 + 10_000 * (d / 30);
                 k.geld += amount;
                 yield money(amount);
             }
@@ -1655,14 +1699,14 @@ public class CaneSell implements ModInitializer {
             Tool t = TOOLS.get(List.copyOf(TOOLS.keySet()).get((month / 2 - 1) % TOOLS.size()));
             return new Vorschau(t.item(), t.name() + " (48 hours)");
         }
-        if (d % 100 == 0) return new Vorschau(Items.NETHERITE_INGOT, "4x Netherite Ingot");
+        if (d % 100 == 0) return new Vorschau(Items.NETHERITE_INGOT, "8x Netherite Ingot");
         if (d % 7 == 0) return new Vorschau(Items.NETHER_STAR, "Jackpot: 2M $, Spawner or Star Tool");
         return switch (d % 6) {
-            case 1 -> new Vorschau(Items.IRON_INGOT, "32x Iron Ingot");
-            case 3 -> new Vorschau(Items.GOLDEN_CARROT, "32x Golden Carrot");
-            case 4 -> new Vorschau(Items.DIAMOND, "3x Diamond");
-            case 5 -> new Vorschau(Items.GOLDEN_APPLE, "4x Golden Apple");
-            default -> new Vorschau(Items.EMERALD, money(5_000 + 2_000 * (d / 30)));
+            case 1 -> new Vorschau(Items.IRON_INGOT, "64x Iron Ingot");
+            case 3 -> new Vorschau(Items.EMERALD, "32x Emerald");
+            case 4 -> new Vorschau(Items.DIAMOND, "12x Diamond");
+            case 5 -> new Vorschau(Items.NETHERITE_INGOT, "1x Netherite Ingot");
+            default -> new Vorschau(Items.EMERALD, money(25_000 + 10_000 * (d / 30)));
         };
     }
 
@@ -1833,6 +1877,15 @@ public class CaneSell implements ModInitializer {
     }
 
     private void initLabels() {
+        PlayerPickItemEvents.BLOCK.register((player, pos, state, includeData) -> {
+            ItemStack wanted = state.getCloneItemStack(player.level(), pos, includeData);
+            Inventory inv = player.getInventory();
+            for (int i = 0; i < 36; i++) {
+                ItemStack s = inv.getItem(i);
+                if (labeled(s) && ItemStack.isSameItemSameComponents(clean(s), wanted)) return s.copy();
+            }
+            return null; // normales Verhalten
+        });
         ServerEntityEvents.ENTITY_LOAD.register((entity, world) -> {
             if (entity instanceof ItemEntity drop && sellable(drop.getItem())) {
                 ItemStack s = drop.getItem().copy();
@@ -1873,6 +1926,19 @@ public class CaneSell implements ModInitializer {
 
     private static void refill(Container target, SimpleContainer source) {
         for (int i = 0; i < source.getContainerSize(); i++) target.setItem(i, source.getItem(i));
+    }
+
+    private static final String PACK_URL = "https://github.com/fabiandopf/CaneSell/raw/main/CaneSell-Pack.zip";
+    private static final String PACK_SHA1 = "28b07c02fd534ee38f60c9c752498f6fe2697da9";
+    private static final UUID PACK_ID = UUID.nameUUIDFromBytes(PACK_URL.getBytes());
+
+    private void sendPack(ServerPlayer p) {
+        if (design) {
+            p.connection.send(new ClientboundResourcePackPushPacket(PACK_ID, PACK_URL, PACK_SHA1, true,
+                    Optional.of(Component.literal("SchmoggiSMP menu design"))));
+        } else {
+            p.connection.send(new ClientboundResourcePackPopPacket(Optional.of(PACK_ID)));
+        }
     }
 
     private static boolean design; // an, sobald das Resource Pack eingerichtet ist
@@ -1936,6 +2002,7 @@ public class CaneSell implements ModInitializer {
                 ObjectiveCriteria.RenderType.INTEGER, false, null);
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             if (hud.add(p.connection)) {
+                if (design) sendPack(p);
                 p.connection.send(new ClientboundSetObjectivePacket(o, 0));
                 p.connection.send(new ClientboundSetDisplayObjectivePacket(DisplaySlot.SIDEBAR, o));
             }
