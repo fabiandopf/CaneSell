@@ -95,6 +95,7 @@ import net.minecraft.tags.EnchantmentTags;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.scores.PlayerTeam;
+import net.minecraft.world.entity.ExperienceOrb;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -949,7 +950,7 @@ public class CaneSell implements ModInitializer {
                     give(p, new ItemStack(item, Math.min(64, left)));
                 }
             }
-            p.giveExperienceLevels(s.xp);
+            giveXp(p, s.xp);
             save("spawner.json", spawner);
             return false;
         });
@@ -988,6 +989,15 @@ public class CaneSell implements ModInitializer {
             }
         }
         save("spawner.json", spawner);
+    }
+
+    // XP als Orbs, damit Mending (Reparatur) greift
+    private static void giveXp(ServerPlayer p, int levels) {
+        int points = 0;
+        for (int l = p.experienceLevel; l < p.experienceLevel + levels; l++) {
+            points += l >= 30 ? 9 * l - 158 : l >= 15 ? 5 * l - 38 : 2 * l + 7;
+        }
+        if (points > 0) ExperienceOrb.award(p.level(), p.position(), points);
     }
 
     private static ItemStack spawnerItem(String typ) {
@@ -1056,7 +1066,7 @@ public class CaneSell implements ModInitializer {
             // Spawner könnte inzwischen abgebaut sein
             if (spawner.liste.get(s.welt + "|" + s.pos) != s) return;
             if (slot == 23) {
-                p.giveExperienceLevels(s.xp);
+                giveXp(p, s.xp);
                 s.xp = 0;
             } else {
                 for (Item item : TYPEN.get(s.typ).drops()) {
