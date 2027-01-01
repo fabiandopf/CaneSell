@@ -94,6 +94,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.tags.EnchantmentTags;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.scores.PlayerTeam;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -110,6 +111,7 @@ public class CaneSell implements ModInitializer {
         double geld;
         boolean book;
         boolean bonus;
+        boolean afkRank;
         boolean afk;
         boolean newYear2027;
         long coins;
@@ -207,6 +209,7 @@ public class CaneSell implements ModInitializer {
                     return 1;
                 }));
             }
+            dispatcher.register(Commands.literal("ec").executes(this::enderChest));
             dispatcher.register(Commands.literal("daily").executes(c -> {
                 openDaily(c.getSource().getPlayerOrException(), -1);
                 return 1;
@@ -288,6 +291,17 @@ public class CaneSell implements ModInitializer {
                                     .suggests((c, builder) -> SharedSuggestionProvider.suggest(
                                             c.getSource().getOnlinePlayerNames(), builder))
                                     .executes(c -> look(c, true))))
+                    .then(Commands.literal("rank")
+                            .then(Commands.literal("give")
+                                    .then(Commands.argument("player", StringArgumentType.word())
+                                            .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                                    c.getSource().getOnlinePlayerNames(), builder))
+                                            .executes(c -> adminRank(c, true))))
+                            .then(Commands.literal("remove")
+                                    .then(Commands.argument("player", StringArgumentType.word())
+                                            .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                                    c.getSource().getOnlinePlayerNames(), builder))
+                                            .executes(c -> adminRank(c, false)))))
                     .then(Commands.literal("reload").executes(c -> {
                         preise = null;
                         shop = null;
@@ -832,10 +846,7 @@ public class CaneSell implements ModInitializer {
         k.geld = Math.round((k.geld - total) * 100) / 100.0;
         save("data.json", daten);
         for (int i = 0; i < amount; i++) {
-            ItemStack s = new ItemStack(item);
-            p.getInventory().add(s);
-            if (!s.isEmpty()) p.level().addFreshEntity(
-                    new ItemEntity(p.level(), p.getX(), p.getY(), p.getZ(), s));
+            give(p, new ItemStack(item));
         }
         p.sendSystemMessage(Component.literal("✓ Bought: " + amount + "x "
                 + new ItemStack(item).getHoverName().getString() + " for " + money(total))
@@ -988,7 +999,8 @@ public class CaneSell implements ModInitializer {
         return s;
     }
 
-    private static void give(ServerPlayer p, ItemStack s) {
+    private void give(ServerPlayer p, ItemStack s) {
+        if (sellable(s)) s.set(DataComponents.LORE, priceLore(s));
         p.getInventory().add(s);
         if (!s.isEmpty()) p.level().addFreshEntity(
                 new ItemEntity(p.level(), p.getX(), p.getY(), p.getZ(), s));
@@ -1512,6 +1524,62 @@ public class CaneSell implements ModInitializer {
         });
     }
 
+    private Gewinn rankWin(int chance) {
+        return new Gewinn("AFK Rank", Items.NAME_TAG, chance, p -> {
+            Konto k = konto(p);
+            if (k.afkRank) {
+                k.coins += 500;
+                msg(p, "You already have the AFK rank: 500 coins instead.");
+            } else {
+                k.afkRank = true;
+                applyRank(p.level().getServer(), k);
+                msg(p, "You got the AFK rank! Use /ec to open your ender chest.");
+            }
+            save("data.json", daten);
+        });
+    }
+
+    // Vanilla-Team: der Prefix erscheint in Chat, Tab-Liste und über dem Kopf
+    private void applyRank(MinecraftServer server, Konto k) {
+        var board = server.getScoreboard();
+        PlayerTeam team = board.getPlayerTeam("rank_afk");
+        if (team == null) {
+            team = board.addPlayerTeam("rank_afk");
+            team.setSeeFriendlyInvisibles(false);
+        }
+        team.setPlayerPrefix(Component.literal("[AFK] ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD));
+        if (k.afkRank) {
+            board.addPlayerToTeam(k.name, team);
+        } else if (board.getPlayersTeam(k.name) == team) {
+            board.removePlayerFromTeam(k.name, team);
+        }
+    }
+
+    // /admin rank give|remove <player>
+    private int adminRank(CommandContext<CommandSourceStack> c, boolean give) {
+        String name = StringArgumentType.getString(c, "player");
+        ServerPlayer online = c.getSource().getServer().getPlayerList().getPlayers().stream()
+                .filter(p -> p.getScoreboardName().equalsIgnoreCase(name)).findFirst().orElse(null);
+        Konto k = online != null ? konto(online) : daten.spieler.values().stream()
+                .filter(x -> x.name.equalsIgnoreCase(name)).findFirst().orElse(null);
+        if (k == null) return reply(c, "Unknown player: " + name);
+        k.afkRank = give;
+        applyRank(c.getSource().getServer(), k);
+        save("data.json", daten);
+        return reply(c, k.name + (give ? " now has the AFK rank." : " no longer has the AFK rank."));
+    }
+
+    private int enderChest(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        ServerPlayer p = c.getSource().getPlayerOrException();
+        if (!konto(p).afkRank) {
+            msg(p, "You need the AFK rank for /ec. Win it in /crates.");
+            return 0;
+        }
+        p.openMenu(new SimpleMenuProvider((syncId, inv, player) ->
+                ChestMenu.threeRows(syncId, inv, p.getEnderChestInventory()), Component.literal("Ender Chest")));
+        return 1;
+    }
+
     private Gewinn toolWin(int chance) {
         return new Gewinn("Random Star Tool", Items.NETHERITE_PICKAXE, chance, p -> {
             List<String> types = List.copyOf(TOOLS.keySet());
@@ -1573,25 +1641,25 @@ public class CaneSell implements ModInitializer {
                 Items.NETHERITE_LEGGINGS, Items.NETHERITE_BOOTS);
         return List.of(
                 new Crate("Common Crate", byId("white_shulker_box"), 60, List.of(
-                        moneyWin(30, 10_000), moneyWin(10, 50_000),
+                        moneyWin(29, 10_000), rankWin(1), moneyWin(10, 50_000),
                         gearWin(20, Items.DIAMOND_HOE, "Farmer's Hoe", efficiency, unbreaking),
                         gearWin(18, Items.IRON_PICKAXE, "Lucky Pickaxe", efficiency, fortune),
                         gearWin(10, Items.IRON_CHESTPLATE, "Guard Plate", protection, unbreaking),
                         itemWin(10, Items.GOLDEN_APPLE, 8), toolWin(2))),
                 new Crate("Rare Crate", byId("blue_shulker_box"), 180, List.of(
-                        moneyWin(30, 100_000), moneyWin(12, 500_000),
+                        moneyWin(29, 100_000), rankWin(1), moneyWin(12, 500_000),
                         armorWin(18, "Knight Armor", diamond, protection, unbreaking),
                         gearWin(18, Items.DIAMOND_AXE, "Lumber King", efficiency, sharpness, unbreaking),
                         gearWin(14, Items.DIAMOND_SWORD, "Hunter Blade", sharpness, looting),
                         spawnerWin(5, 1), toolWin(3))),
                 new Crate("Epic Crate", byId("purple_shulker_box"), 420, List.of(
-                        moneyWin(30, 500_000), moneyWin(5, 2_000_000),
+                        moneyWin(29, 500_000), rankWin(1), moneyWin(5, 2_000_000),
                         gearWin(15, Items.NETHERITE_SWORD, "Reaper", sharpness, looting, unbreaking, mending),
                         gearWin(10, Items.NETHERITE_PICKAXE, "Deep Digger", efficiency, fortune, unbreaking, mending),
                         itemWin(10, Items.ENCHANTED_GOLDEN_APPLE, 3),
                         spawnerWin(15, 1), toolWin(15))),
                 new Crate("Legendary Crate", byId("yellow_shulker_box"), 900, List.of(
-                        moneyWin(30, 2_000_000), moneyWin(8, 10_000_000),
+                        moneyWin(29, 2_000_000), rankWin(1), moneyWin(8, 10_000_000),
                         armorWin(17, "Emperor Armor", netherite, protection, unbreaking, mending),
                         gearWin(10, Items.ELYTRA, "Phoenix Wings", unbreaking, mending),
                         gearWin(5, Items.MACE, "Thunder Mace", unbreaking, mending),
@@ -1902,7 +1970,9 @@ public class CaneSell implements ModInitializer {
             new Update("TOTCH66", Items.LAPIS_BLOCK, List.of("New shop category",
                     "Blue building blocks")),
             new Update("Better Gear", Items.DIAMOND_SWORD, List.of("Special crate gear",
-                    "Tools fully enchanted", "Bigger daily rewards")));
+                    "Tools fully enchanted", "Bigger daily rewards")),
+            new Update("AFK Rank", Items.NAME_TAG, List.of("1% chance in every crate",
+                    "[AFK] tag in chat and tab", "Open your ender chest with /ec")));
 
     private void openUpdates(ServerPlayer p) {
         openUpdates(p, 0);
@@ -2069,6 +2139,7 @@ public class CaneSell implements ModInitializer {
 
     private void welcome(ServerPlayer p) {
         Konto k = konto(p);
+        if (k.afkRank && p.tickCount < 20) applyRank(p.level().getServer(), k);
         // Nach einem Neustart wieder AFK setzen
         if (k.afk && !afk.containsKey(p.getUUID()) && p.tickCount > 5) {
             Afk a = new Afk();
@@ -2201,6 +2272,8 @@ public class CaneSell implements ModInitializer {
                     .withStyle(ChatFormatting.GREEN)));
             if (lore.equals(s.get(DataComponents.LORE))) continue;
             s.set(DataComponents.LORE, lore);
+            // Was in der Hand liegt (z. B. ein geleerter Eimer), bleibt wie in Vanilla einzeln
+            if (i == inv.getSelectedSlot()) continue;
             // Frisch aufgesammelte Items auf vorhandene Stapel legen
             for (int j = 0; j < 36 && !s.isEmpty(); j++) {
                 ItemStack other = inv.getItem(j);
@@ -2267,7 +2340,7 @@ public class CaneSell implements ModInitializer {
         long days = minutes / 1440;
         long hours = minutes / 60 % 24;
         String text = "";
-        if (days > 0) text += days + "d ";
+        if (days > 0) return days + "d" + (hours > 0 ? " " + hours + "h" : "");
         if (hours > 0) text += hours + "h ";
         return text + minutes % 60 + "m";
     }
