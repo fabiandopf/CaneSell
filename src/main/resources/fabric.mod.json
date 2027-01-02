@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "canesell",
   "version": "1.0",
-  "name": "CaneSell",
+  "name": "SchmokeySMP",
   "environment": "*",
   "entrypoints": { "main": ["de.canesell.CaneSell"] },
   "depends": { "fabricloader": ">=0.19.5", "minecraft": "26.3", "java": ">=25", "fabric-api": "*" }
