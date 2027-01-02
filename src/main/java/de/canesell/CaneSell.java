@@ -2,6 +2,10 @@ package de.canesell;
 
 import com.google.gson.JsonElement;
 import com.mojang.serialization.JsonOps;
+import io.netty.buffer.Unpooled;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.world.level.GameType;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.mojang.brigadier.arguments.DoubleArgumentType;
@@ -115,6 +119,7 @@ public class CaneSell implements ModInitializer {
         boolean book;
         boolean bonus;
         boolean afkRank;
+        String rank = "";
         boolean afk;
         boolean newYear2027;
         long coins;
@@ -214,6 +219,10 @@ public class CaneSell implements ModInitializer {
                 }));
             }
             dispatcher.register(Commands.literal("ec").executes(this::enderChest));
+            dispatcher.register(Commands.literal("guide").executes(c -> {
+                give(c.getSource().getPlayerOrException(), guide());
+                return 1;
+            }));
             dispatcher.register(Commands.literal("daily").executes(c -> {
                 openDaily(c.getSource().getPlayerOrException(), -1);
                 return 1;
@@ -300,7 +309,10 @@ public class CaneSell implements ModInitializer {
                                     .then(Commands.argument("player", StringArgumentType.word())
                                             .suggests((c, builder) -> SharedSuggestionProvider.suggest(
                                                     c.getSource().getOnlinePlayerNames(), builder))
-                                            .executes(c -> adminRank(c, true))))
+                                            .then(Commands.argument("rank", StringArgumentType.word())
+                                                    .suggests((c, builder) -> SharedSuggestionProvider.suggest(
+                                                            RAENGE.keySet(), builder))
+                                                    .executes(c -> adminRank(c, true)))))
                             .then(Commands.literal("remove")
                                     .then(Commands.argument("player", StringArgumentType.word())
                                             .suggests((c, builder) -> SharedSuggestionProvider.suggest(
@@ -1588,39 +1600,87 @@ public class CaneSell implements ModInitializer {
         });
     }
 
+    record Rang(String team, String prefix, ChatFormatting color) {}
+
+    // Teamnamen sortieren zugleich die Tab-Liste: Owner ganz oben
+    private static final Map<String, Rang> RAENGE = new LinkedHashMap<>();
+    static {
+        RAENGE.put("owner", new Rang("rank_a_owner", "[Owner] ", ChatFormatting.RED));
+        RAENGE.put("admin", new Rang("rank_b_admin", "[Admin] ", ChatFormatting.GOLD));
+        RAENGE.put("mod", new Rang("rank_c_mod", "[Mod] ", ChatFormatting.GREEN));
+        RAENGE.put("vip", new Rang("rank_d_vip", "[VIP] ", ChatFormatting.LIGHT_PURPLE));
+        RAENGE.put("afk", new Rang("rank_e_afk", "[AFK] ", ChatFormatting.AQUA));
+    }
+
+    private static boolean hasRank(Konto k) {
+        return k.afkRank || (k.rank != null && !k.rank.isEmpty());
+    }
+
     // Vanilla-Team: der Prefix erscheint in Chat, Tab-Liste und über dem Kopf
     private void applyRank(MinecraftServer server, Konto k) {
         var board = server.getScoreboard();
-        PlayerTeam team = board.getPlayerTeam("rank_afk");
+        String key = k.rank != null && RAENGE.containsKey(k.rank) ? k.rank : k.afkRank ? "afk" : "";
+        Rang r = RAENGE.get(key);
+        if (r == null) {
+            PlayerTeam old = board.getPlayersTeam(k.name);
+            if (old != null && old.getName().startsWith("rank_")) board.removePlayerFromTeam(k.name, old);
+            return;
+        }
+        PlayerTeam team = board.getPlayerTeam(r.team());
         if (team == null) {
-            team = board.addPlayerTeam("rank_afk");
+            team = board.addPlayerTeam(r.team());
             team.setSeeFriendlyInvisibles(false);
         }
-        team.setPlayerPrefix(Component.literal("[AFK] ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD));
-        if (k.afkRank) {
-            board.addPlayerToTeam(k.name, team);
-        } else if (board.getPlayersTeam(k.name) == team) {
-            board.removePlayerFromTeam(k.name, team);
-        }
+        team.setPlayerPrefix(Component.literal(r.prefix()).withStyle(r.color(), ChatFormatting.BOLD));
+        board.addPlayerToTeam(k.name, team);
     }
 
-    // /admin rank give|remove <player>
+    // /admin rank give <player> <rank> und /admin rank remove <player>
     private int adminRank(CommandContext<CommandSourceStack> c, boolean give) {
         String name = StringArgumentType.getString(c, "player");
+        String rank = give ? StringArgumentType.getString(c, "rank").toLowerCase(Locale.ROOT) : "";
+        if (give && !RAENGE.containsKey(rank)) return reply(c, "Ranks: " + String.join(", ", RAENGE.keySet()));
         ServerPlayer online = c.getSource().getServer().getPlayerList().getPlayers().stream()
                 .filter(p -> p.getScoreboardName().equalsIgnoreCase(name)).findFirst().orElse(null);
         Konto k = online != null ? konto(online) : daten.spieler.values().stream()
                 .filter(x -> x.name.equalsIgnoreCase(name)).findFirst().orElse(null);
         if (k == null) return reply(c, "Unknown player: " + name);
-        k.afkRank = give;
+        if (!give) {
+            k.rank = "";
+            k.afkRank = false;
+        } else if (rank.equals("afk")) {
+            k.afkRank = true;
+        } else {
+            k.rank = rank;
+        }
         applyRank(c.getSource().getServer(), k);
         save("data.json", daten);
-        return reply(c, k.name + (give ? " now has the AFK rank." : " no longer has the AFK rank."));
+        return reply(c, k.name + (give ? " got the rank " + rank + "." : " has no rank now."));
+    }
+
+    // Team-Spectator erscheint für andere in der Tab-Liste wie ein normaler Spieler
+    private void hideSpectators(MinecraftServer server) {
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            if (!p.isSpectator()) continue;
+            String rank = konto(p).rank;
+            if (!"owner".equals(rank) && !"admin".equals(rank) && !"mod".equals(rank)) continue;
+            var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), server.registryAccess());
+            buf.writeEnumSet(EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_GAME_MODE),
+                    ClientboundPlayerInfoUpdatePacket.Action.class);
+            buf.writeVarInt(1);
+            buf.writeUUID(p.getUUID());
+            buf.writeVarInt(GameType.SURVIVAL.getId());
+            var packet = ClientboundPlayerInfoUpdatePacket.STREAM_CODEC.decode(buf);
+            buf.release();
+            for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+                if (other != p) other.connection.send(packet);
+            }
+        }
     }
 
     private int enderChest(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
         ServerPlayer p = c.getSource().getPlayerOrException();
-        if (!konto(p).afkRank) {
+        if (!hasRank(konto(p))) {
             msg(p, "You need the AFK rank for /ec. Win it in /crates.");
             return 0;
         }
@@ -1994,36 +2054,8 @@ public class CaneSell implements ModInitializer {
     record Update(String name, Item icon, List<String> changes) {}
 
     private static final List<Update> UPDATES = List.of(
-            new Update("Economy", Items.EMERALD, List.of("Money and /money", "/sell with sell multipliers",
-                    "/sellprices and /baltop")),
-            new Update("Shop", Items.CHEST, List.of("/shop for food, redstone and eggs",
-                    "Confirm before buying")),
-            new Update("Spawners", Items.SPAWNER, List.of("7 custom spawners", "1-3 items per drop",
-                    "Collect items and XP")),
-            new Update("Star Tools", Items.NETHERITE_PICKAXE, List.of("Pickaxe, Shovel, Axe",
-                    "Bucket and Sell-Axe", "Each lasts 48 hours")),
-            new Update("New Design", Items.EMERALD_BLOCK, List.of("Green menus", "Prices below item names",
-                    "Guide book with 10K $ bonus")),
-            new Update("Rewards", Items.NETHER_STAR, List.of("/pay", "/daily with 365 days",
-                    "Weekly jackpot", "/updates")),
-            new Update("More Redstone", Items.REDSTONE, List.of("Rails and minecarts", "Slime, TNT and more",
-                    "Daily rewards by week")),
-            new Update("AFK Coins", Items.GOLD_NUGGET, List.of("/afk protects you", "1 coin per minute",
-                    "/afk again to stop")),
-            new Update("Crates", Items.ENDER_CHEST, List.of("4 crates for AFK coins", "Spinning animation",
-                    "/crates")),
-            new Update("New Year 2027", Items.FIREWORK_ROCKET, List.of("Fireworks and 500K $ gift",
-                    "Souvenir rocket", "Sell multi level-up animation")),
-            new Update("Resource Pack", Items.PAINTING, List.of("Custom green menus",
-                    "Box around money and playtime", "Playtime shown in days")),
-            new Update("TOTCH66", Items.LAPIS_BLOCK, List.of("New shop category",
-                    "Blue building blocks")),
-            new Update("Better Gear", Items.DIAMOND_SWORD, List.of("Special crate gear",
-                    "Tools fully enchanted", "Bigger daily rewards")),
-            new Update("AFK Rank", Items.NAME_TAG, List.of("1% chance in every crate",
-                    "[AFK] tag in chat and tab", "Open your ender chest with /ec")),
-            new Update("Market", Items.GOLD_INGOT, List.of("/ah auction house", "/order buy orders",
-                    "Amounts like 10k and 2.5m")));
+            new Update("Season 1", Items.NETHER_STAR, List.of("The server is open!", "Read your guide book",
+                    "Try /shop, /ah and /daily")));
 
     private void openUpdates(ServerPlayer p) {
         openUpdates(p, 0);
@@ -2190,7 +2222,7 @@ public class CaneSell implements ModInitializer {
 
     private void welcome(ServerPlayer p) {
         Konto k = konto(p);
-        if (k.afkRank && p.tickCount < 20) applyRank(p.level().getServer(), k);
+        if (hasRank(k) && p.tickCount < 20) applyRank(p.level().getServer(), k);
         // Nach einem Neustart wieder AFK setzen
         if (k.afk && !afk.containsKey(p.getUUID()) && p.tickCount > 5) {
             Afk a = new Afk();
@@ -2233,14 +2265,22 @@ public class CaneSell implements ModInitializer {
 
     private ItemStack guide() {
         String[] pages = {
-                "Welcome to SchmoggiSMP!\n\nHold this book to get your first 10K $.\n(Once per player)",
+                "Welcome to\nSchmoggiSMP!\n\nHold this book to get your first 10K $.\n\nRead on for tips!",
+                "QUICK START\n\n1. Hold this book\n2. /daily\n3. Farm Sugar Cane\n4. /sell all\n5. Buy spawners",
                 "CURRENT META\n\nSugar Cane\n" + money(price(Items.SUGAR_CANE))
-                        + " each\n\nBuild a farm and sell it!",
-                "MONEY\n\n/money - balance\n/baltop - top 10\n/shop - buy things\n/pay name amount\n/daily - rewards\n/updates\n/afk - earn coins\n/crates",
-                "SELLING\n\n/sell - sell menu\n/sell hand\n/sell all\n/worth - item value\n/sellprices",
-                "SELL MULTI\n\n/sellmulti\n\n+0.1 per 10,000 items sold per category. Max x3.0.",
-                "SPAWNERS\n\nBuy in /shop. Right click to collect items and XP.",
-                "STAR TOOLS\n\nBuy in /shop. They last 48 hours."
+                        + " each\n\nBuild a big farm!",
+                "SELLING\n\n/sell - menu\n/sell hand\n/sell all\n/worth\n/sellprices",
+                "SELL MULTI\n\n/sellmulti\n\n+0.1 per 10,000 sold in a category. Max x3.0.",
+                "MONEY\n\n/money\n/baltop\n/pay name 10k\n\nk = 1,000\nm = 1,000,000",
+                "SHOP\n\n/shop\nFood, redstone, blocks, eggs, spawners, Star Tools.",
+                "SPAWNERS\n\nRight click: get items and XP.\nSneak + right click with same spawner: stack.",
+                "STAR TOOLS\n\nLast 48 hours.\n3x3, tree felling, selling chests.\nSneak + right click: Silk Touch.",
+                "AUCTION HOUSE\n\n/ah - browse\n/ah name - search\n/ah sell 10k\n\n25 listings, 48h",
+                "ORDERS\n\n/order - deliver and earn\n/order create\n item amount price\n\nCollect in\nYour orders.",
+                "DAILY\n\n/daily\n\n365 rewards. A jackpot every 7th day!",
+                "AFK & CRATES\n\n/afk - 1 coin per minute, safe\n/crates - spend coins",
+                "AFK RANK\n\n1% in every crate.\nUse /ec to open your ender chest.",
+                "MORE\n\n/updates - news\n/guide - new book\n\nNo cheating.\nHave fun!"
         };
         List<Filterable<Component>> content = new ArrayList<>();
         for (String page : pages) content.add(Filterable.passThrough(Component.literal(page)));
@@ -2882,6 +2922,7 @@ public class CaneSell implements ModInitializer {
         tickLevelUps(server);
         tickAfk(server);
         tickFireworks(server);
+        hideSpectators(server);
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             if (p.containerMenu instanceof SpinMenu spin) spin.tick(p);
         }
