@@ -1,5 +1,7 @@
 package de.canesell;
 
+import com.google.gson.JsonElement;
+import com.mojang.serialization.JsonOps;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.mojang.brigadier.arguments.DoubleArgumentType;
@@ -155,6 +157,7 @@ public class CaneSell implements ModInitializer {
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
         initLabels();
         initKeepsake();
+        initMarket();
         initAfk();
         initSpawners();
         initTools();
@@ -198,7 +201,7 @@ public class CaneSell implements ModInitializer {
                     .then(Commands.argument("player", StringArgumentType.word())
                             .suggests((c, builder) -> SharedSuggestionProvider.suggest(
                                     c.getSource().getOnlinePlayerNames(), builder))
-                            .then(Commands.argument("amount", DoubleArgumentType.doubleArg(1, 1e12))
+                            .then(Commands.argument("amount", StringArgumentType.word())
                                     .executes(this::pay))));
             dispatcher.register(Commands.literal("afk").executes(c -> {
                 toggleAfk(c.getSource().getPlayerOrException());
@@ -254,19 +257,19 @@ public class CaneSell implements ModInitializer {
                                     .then(Commands.argument("player", StringArgumentType.word())
                                             .suggests((c, builder) -> SharedSuggestionProvider.suggest(
                                                     c.getSource().getOnlinePlayerNames(), builder))
-                                            .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
+                                            .then(Commands.argument("amount", StringArgumentType.word())
                                                     .executes(c -> adminMoney(c, "add")))))
                             .then(Commands.literal("remove")
                                     .then(Commands.argument("player", StringArgumentType.word())
                                             .suggests((c, builder) -> SharedSuggestionProvider.suggest(
                                                     c.getSource().getOnlinePlayerNames(), builder))
-                                            .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
+                                            .then(Commands.argument("amount", StringArgumentType.word())
                                                     .executes(c -> adminMoney(c, "remove")))))
                             .then(Commands.literal("set")
                                     .then(Commands.argument("player", StringArgumentType.word())
                                             .suggests((c, builder) -> SharedSuggestionProvider.suggest(
                                                     c.getSource().getOnlinePlayerNames(), builder))
-                                            .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e12))
+                                            .then(Commands.argument("amount", StringArgumentType.word())
                                                     .executes(c -> adminMoney(c, "set"))))))
                     .then(Commands.literal("fireworks").executes(c -> {
                         celebrate(c.getSource().getPlayerOrException());
@@ -327,7 +330,9 @@ public class CaneSell implements ModInitializer {
     // Geld aus dem Nichts hinzufügen, entfernen oder setzen, auch für Offline-Spieler
     private int adminMoney(CommandContext<CommandSourceStack> c, String mode) {
         String name = StringArgumentType.getString(c, "player");
-        double amount = DoubleArgumentType.getDouble(c, "amount");
+        String text = StringArgumentType.getString(c, "amount");
+        double amount = text.equals("0") ? 0 : parseAmount(text);
+        if (amount < 0) return reply(c, "Invalid amount: " + text);
         ServerPlayer online = c.getSource().getServer().getPlayerList().getPlayers().stream()
                 .filter(p -> p.getScoreboardName().equalsIgnoreCase(name)).findFirst().orElse(null);
         Konto k = online != null ? konto(online) : daten.spieler.values().stream()
@@ -866,6 +871,7 @@ public class CaneSell implements ModInitializer {
         long zeit;
         int xp;
         int xpRest;
+        int stack = 1;
         Map<String, Integer> lager = new TreeMap<>();
     }
 
@@ -903,8 +909,21 @@ public class CaneSell implements ModInitializer {
             if (!(player instanceof ServerPlayer p) || p.isSpectator()) return InteractionResult.PASS;
             Spawner clicked = spawner.liste.get(key(p, hit.getBlockPos()));
             if (clicked != null) {
-                if (!clicked.owner.equals(p.getStringUUID())) msg(p, "This is not your spawner.");
-                else openSpawner(p, clicked);
+                ItemStack inHand = p.getItemInHand(hand);
+                CustomData data = inHand.get(DataComponents.CUSTOM_DATA);
+                boolean same = data != null
+                        && data.copyTag().getStringOr("canesell_spawner", "").equals(clicked.typ);
+                if (!clicked.owner.equals(p.getStringUUID())) {
+                    msg(p, "This is not your spawner.");
+                } else if (p.isShiftKeyDown() && same) {
+                    produce(p, clicked); // bisherige Zeit mit alter Anzahl abrechnen
+                    clicked.stack++;
+                    inHand.shrink(1);
+                    save("spawner.json", spawner);
+                    msg(p, TYPEN.get(clicked.typ).name() + "-Spawner stacked: x" + clicked.stack);
+                } else {
+                    openSpawner(p, clicked);
+                }
                 return InteractionResult.SUCCESS;
             }
             ItemStack held = p.getItemInHand(hand);
@@ -941,9 +960,17 @@ public class CaneSell implements ModInitializer {
                 return false;
             }
             produce(p, s);
+            if (s.lager.values().stream().mapToLong(Integer::longValue).sum() > 2304 || s.xp > 1000) {
+                msg(p, "Collect the items and XP first.");
+                return false;
+            }
             spawner.liste.remove(key);
             p.level().setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
-            give(p, spawnerItem(s.typ));
+            for (int left = s.stack; left > 0; left -= 64) {
+                ItemStack back = spawnerItem(s.typ);
+                back.setCount(Math.min(64, left));
+                give(p, back);
+            }
             for (var e : s.lager.entrySet()) {
                 Item item = dropItem(s, e.getKey());
                 for (int left = e.getValue(); item != null && left > 0; left -= 64) {
@@ -978,14 +1005,15 @@ public class CaneSell implements ModInitializer {
         s.zeit += due * INTERVALL;
         int stored = s.lager.values().stream().mapToInt(Integer::intValue).sum();
         List<Item> drops = TYPEN.get(s.typ).drops();
-        for (long i = 0; i < due && stored < MAX_LAGER; i++) {
-            int n = Math.min(1 + random.nextInt(3), MAX_LAGER - stored);
+        int cap = (int) Math.min((long) MAX_LAGER * s.stack, 100_000_000L);
+        for (long i = 0; i < due && stored < cap; i++) {
+            int n = Math.min((1 + random.nextInt(3)) * s.stack, cap - stored);
             s.lager.merge(id(drops.get(random.nextInt(drops.size()))), n, Integer::sum);
             stored += n;
             // alle 6 Drops (3 Minuten) ein Level
             if (++s.xpRest >= 6) {
                 s.xpRest = 0;
-                s.xp++;
+                s.xp += s.stack;
             }
         }
         save("spawner.json", spawner);
@@ -1035,6 +1063,8 @@ public class CaneSell implements ModInitializer {
                 + money(value)).withStyle(ChatFormatting.GREEN));
     }
 
+    private static final int[] XP_MENGEN = {1, 10, 30, 100};
+
     private void openSpawner(ServerPlayer p, Spawner s) {
         produce(p, s);
         SimpleContainer box = new SimpleContainer(27);
@@ -1044,10 +1074,14 @@ public class CaneSell implements ModInitializer {
             if (n > 0) box.setItem(slot++, icon(item, null, "Stored: " + n));
         }
         box.setItem(21, icon(Items.CHEST, "Collect items"));
-        box.setItem(23, icon(Items.EXPERIENCE_BOTTLE, "Collect XP", s.xp + " levels"));
+        box.setItem(22, icon(Items.EXPERIENCE_BOTTLE, "Collect all XP", s.xp + " levels", "Max. 1000 per click"));
+        for (int i = 0; i < XP_MENGEN.length; i++) {
+            box.setItem(23 + i, icon(Items.EXPERIENCE_BOTTLE, "Collect " + XP_MENGEN[i] + " levels",
+                    "Stored: " + s.xp));
+        }
         frame(box);
         p.openMenu(new SimpleMenuProvider((syncId, inv, player) -> new SpawnerMenu(syncId, inv, box, s),
-                title(TYPEN.get(s.typ).name() + "-Spawner", 3)));
+                title(TYPEN.get(s.typ).name() + "-Spawner x" + s.stack, 3)));
     }
 
     private class SpawnerMenu extends ChestMenu {
@@ -1061,13 +1095,14 @@ public class CaneSell implements ModInitializer {
         @Override
         public void clicked(int slot, int button, ContainerInput input, Player player) {
             sendAllDataToRemote();
-            if (!(player instanceof ServerPlayer p) || (slot != 21 && slot != 23)) return;
+            if (!(player instanceof ServerPlayer p) || (slot < 21 || slot > 26)) return;
             if (input != ContainerInput.PICKUP && input != ContainerInput.QUICK_MOVE) return;
             // Spawner könnte inzwischen abgebaut sein
             if (spawner.liste.get(s.welt + "|" + s.pos) != s) return;
-            if (slot == 23) {
-                giveXp(p, s.xp);
-                s.xp = 0;
+            if (slot >= 22) {
+                int take = Math.min(s.xp, slot == 22 ? 1000 : XP_MENGEN[slot - 23]);
+                giveXp(p, take);
+                s.xp -= take;
             } else {
                 for (Item item : TYPEN.get(s.typ).drops()) {
                     int left = s.lager.getOrDefault(id(item), 0);
@@ -1414,7 +1449,11 @@ public class CaneSell implements ModInitializer {
         String name = StringArgumentType.getString(c, "player");
         ServerPlayer to = c.getSource().getServer().getPlayerList().getPlayers().stream()
                 .filter(p -> p.getScoreboardName().equalsIgnoreCase(name)).findFirst().orElse(null);
-        double amount = Math.round(DoubleArgumentType.getDouble(c, "amount") * 100) / 100.0;
+        double amount = parseAmount(StringArgumentType.getString(c, "amount"));
+        if (amount < 1) {
+            msg(from, "Invalid amount. Examples: 500, 10k, 2.5m");
+            return 0;
+        }
         if (to == null || to == from) {
             msg(from, to == null ? "Player not online: " + name : "You cannot pay yourself.");
             return 0;
@@ -1982,7 +2021,9 @@ public class CaneSell implements ModInitializer {
             new Update("Better Gear", Items.DIAMOND_SWORD, List.of("Special crate gear",
                     "Tools fully enchanted", "Bigger daily rewards")),
             new Update("AFK Rank", Items.NAME_TAG, List.of("1% chance in every crate",
-                    "[AFK] tag in chat and tab", "Open your ender chest with /ec")));
+                    "[AFK] tag in chat and tab", "Open your ender chest with /ec")),
+            new Update("Market", Items.GOLD_INGOT, List.of("/ah auction house", "/order buy orders",
+                    "Amounts like 10k and 2.5m")));
 
     private void openUpdates(ServerPlayer p) {
         openUpdates(p, 0);
@@ -2297,6 +2338,474 @@ public class CaneSell implements ModInitializer {
         }
     }
 
+    // ---------- Auktionshaus und Orders ----------
+
+    static class Listing {
+        long id;
+        String seller;
+        String name;
+        JsonElement item;
+        double price;
+        long expires;
+    }
+
+    static class Order {
+        long id;
+        String owner;
+        String name;
+        String item;
+        int wanted;
+        int delivered;
+        int collected;
+        double each;
+        long expires;
+        boolean closed;
+    }
+
+    static class Market {
+        long nextId = 1;
+        List<Listing> listings = new ArrayList<>();
+        List<Order> orders = new ArrayList<>();
+    }
+
+    record View(String search, int sort, int filter, int page) {}
+
+    private static final String[] AH_SORT = {"Newest", "Lowest price", "Highest price", "Ending soon"};
+    private static final String[] ORDER_SORT = {"Most money per item", "Newest", "Most delivered", "Most paid"};
+    private static final String[] FILTERS = {"All", "Blocks", "Tools & armor", "Food", "Other"};
+    private static final long HOUR = 60L * 60 * 1000;
+    private Market market;
+
+    private void initMarket() {
+        try {
+            Path path = dir.resolve("market.json");
+            market = Files.exists(path) ? gson.fromJson(Files.readString(path), Market.class) : new Market();
+        } catch (IOException e) {
+            throw new IllegalStateException("market.json nicht lesbar", e);
+        }
+        CommandRegistrationCallback.EVENT.register((dispatcher, registry, env) -> {
+            for (String name : List.of("ah", "auction")) {
+                dispatcher.register(Commands.literal(name)
+                        .executes(c -> showAh(c, ""))
+                        .then(Commands.literal("sell")
+                                .then(Commands.argument("price", StringArgumentType.word()).executes(this::ahSell)))
+                        .then(Commands.argument("search", StringArgumentType.greedyString())
+                                .executes(c -> showAh(c, StringArgumentType.getString(c, "search")))));
+            }
+            for (String name : List.of("order", "orders")) {
+                dispatcher.register(Commands.literal(name)
+                        .executes(c -> showOrders(c, ""))
+                        .then(Commands.literal("create")
+                                .then(Commands.argument("item", StringArgumentType.word())
+                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(
+                                                BuiltInRegistries.ITEM.stream().map(CaneSell::id), b))
+                                        .then(Commands.argument("amount", StringArgumentType.word())
+                                                .then(Commands.argument("price", StringArgumentType.word())
+                                                        .executes(this::createOrder)))))
+                        .then(Commands.argument("search", StringArgumentType.greedyString())
+                                .executes(c -> showOrders(c, StringArgumentType.getString(c, "search")))));
+            }
+        });
+    }
+
+    // 500, 10k, 2.5m, 1b
+    private static double parseAmount(String text) {
+        String t = text.trim().toLowerCase(Locale.ROOT).replace(',', '.');
+        double factor = 1;
+        if (t.endsWith("k")) factor = 1e3;
+        else if (t.endsWith("m")) factor = 1e6;
+        else if (t.endsWith("b")) factor = 1e9;
+        if (factor > 1) t = t.substring(0, t.length() - 1);
+        try {
+            double value = Math.round(Double.parseDouble(t) * factor * 100) / 100.0;
+            return value > 0 && value <= 1e12 ? value : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static JsonElement pack(ServerPlayer p, ItemStack s) {
+        return ItemStack.CODEC.encodeStart(p.level().registryAccess().createSerializationContext(JsonOps.INSTANCE), s)
+                .getOrThrow();
+    }
+
+    private static ItemStack unpack(ServerPlayer p, JsonElement json) {
+        return ItemStack.CODEC.parse(p.level().registryAccess().createSerializationContext(JsonOps.INSTANCE), json)
+                .result().orElse(ItemStack.EMPTY);
+    }
+
+    // Anzeige-Kopie mit zusätzlichen Zeilen
+    private static ItemStack withLines(ItemStack item, String... lines) {
+        ItemStack s = item.copy();
+        ItemLore old = s.get(DataComponents.LORE);
+        List<Component> lore = new ArrayList<>();
+        if (old != null) lore.addAll(old.lines());
+        for (String line : lines) lore.add(Component.literal(line));
+        s.set(DataComponents.LORE, new ItemLore(lore));
+        return s;
+    }
+
+    private static boolean matches(ItemStack s, String seller, View v) {
+        String q = v.search().toLowerCase(Locale.ROOT);
+        boolean found = q.isEmpty() || id(s.getItem()).contains(q.replace(' ', '_'))
+                || s.getHoverName().getString().toLowerCase(Locale.ROOT).contains(q)
+                || seller.toLowerCase(Locale.ROOT).contains(q);
+        int type = s.isDamageableItem() ? 2 : s.has(DataComponents.FOOD) ? 3
+                : s.getItem() instanceof BlockItem ? 1 : 4;
+        return found && (v.filter() == 0 || v.filter() == type);
+    }
+
+    private static String left(long expires) {
+        return playtime(Math.max(0, (expires - System.currentTimeMillis()) / 60_000));
+    }
+
+    private void saveMarket() {
+        save("market.json", market);
+        save("data.json", daten);
+    }
+
+    private void red(ServerPlayer p, String text) {
+        p.sendSystemMessage(Component.literal(text).withStyle(ChatFormatting.RED));
+    }
+
+    private void green(ServerPlayer p, String text) {
+        p.sendSystemMessage(Component.literal(text).withStyle(ChatFormatting.GREEN));
+    }
+
+    // Untere Leiste: Seiten, Sortierung, Filter, eigene Einträge
+    private void bar(SimpleContainer box, Map<Integer, Runnable> clicks, View v, int pages, String[] sorts,
+                     java.util.function.Consumer<View> open, Runnable mine, String mineName) {
+        box.setItem(46, icon(Items.HOPPER, "Sort: " + sorts[v.sort()], "Click to change"));
+        clicks.put(46, () -> open.accept(new View(v.search(), (v.sort() + 1) % sorts.length, v.filter(), 0)));
+        box.setItem(47, icon(Items.PAPER, "Filter: " + FILTERS[v.filter()], "Click to change"));
+        clicks.put(47, () -> open.accept(new View(v.search(), v.sort(), (v.filter() + 1) % FILTERS.length, 0)));
+        box.setItem(49, icon(Items.CHEST, mineName));
+        clicks.put(49, mine);
+        box.setItem(51, icon(Items.BOOK, "Refresh", "Page " + (v.page() + 1) + " of " + pages));
+        clicks.put(51, () -> open.accept(v));
+        if (v.page() > 0) {
+            box.setItem(45, icon(Items.ARROW, "Back"));
+            clicks.put(45, () -> open.accept(new View(v.search(), v.sort(), v.filter(), v.page() - 1)));
+        }
+        if (v.page() < pages - 1) {
+            box.setItem(53, icon(Items.ARROW, "Next"));
+            clicks.put(53, () -> open.accept(new View(v.search(), v.sort(), v.filter(), v.page() + 1)));
+        }
+    }
+
+    // ----- Auktionshaus -----
+
+    private int showAh(CommandContext<CommandSourceStack> c, String search) throws CommandSyntaxException {
+        openAh(c.getSource().getPlayerOrException(), new View(search, 0, 0, 0));
+        return 1;
+    }
+
+    private int ahSell(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        ServerPlayer p = c.getSource().getPlayerOrException();
+        double price = parseAmount(StringArgumentType.getString(c, "price"));
+        ItemStack held = p.getMainHandItem();
+        if (price < 1) red(p, "Invalid price. Examples: 500, 10k, 2.5m");
+        else if (held.isEmpty()) red(p, "Hold the item you want to sell.");
+        else if (market.listings.stream().filter(l -> l.seller.equals(p.getStringUUID())).count() >= 25) {
+            red(p, "You already have 25 listings.");
+        } else {
+            konto(p);
+            Listing l = new Listing();
+            l.id = market.nextId++;
+            l.seller = p.getStringUUID();
+            l.name = p.getScoreboardName();
+            l.item = pack(p, clean(held));
+            l.price = price;
+            l.expires = System.currentTimeMillis() + 48 * HOUR;
+            market.listings.add(l);
+            held.setCount(0);
+            saveMarket();
+            green(p, "✓ Listed for " + money(price) + " (48 hours).");
+        }
+        return 1;
+    }
+
+    private void openAh(ServerPlayer p, View v) {
+        long now = System.currentTimeMillis();
+        Comparator<Listing> order = switch (v.sort()) {
+            case 1 -> Comparator.comparingDouble(l -> l.price);
+            case 2 -> Comparator.<Listing>comparingDouble(l -> l.price).reversed();
+            case 3 -> Comparator.comparingLong(l -> l.expires);
+            default -> Comparator.<Listing>comparingLong(l -> l.id).reversed();
+        };
+        List<Listing> list = market.listings.stream()
+                .filter(l -> l.expires > now && matches(unpack(p, l.item), l.name, v)).sorted(order).toList();
+        int pages = Math.max(1, (list.size() + 44) / 45);
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        for (int i = 0; i < 45 && v.page() * 45 + i < list.size(); i++) {
+            Listing l = list.get(v.page() * 45 + i);
+            box.setItem(i, withLines(unpack(p, l.item), "Price: " + money(l.price), "Seller: " + l.name,
+                    "Time left: " + left(l.expires)));
+            clicks.put(i, () -> confirmBuy(p, l, v));
+        }
+        bar(box, clicks, v, pages, AH_SORT, next -> openAh(p, next), () -> openMyListings(p, v), "Your listings");
+        openInfo(p, box, "Auction House", clicks);
+    }
+
+    private void confirmBuy(ServerPlayer p, Listing l, View v) {
+        if (l.seller.equals(p.getStringUUID())) {
+            openMyListings(p, v);
+            return;
+        }
+        SimpleContainer box = new SimpleContainer(54);
+        box.setItem(13, withLines(unpack(p, l.item), "Price: " + money(l.price), "Seller: " + l.name));
+        box.setItem(48, icon(Items.EMERALD_BLOCK, "Confirm", "Buy for " + money(l.price)));
+        box.setItem(50, icon(Items.REDSTONE_BLOCK, "Cancel"));
+        openInfo(p, box, "Auction House", Map.of(48, () -> {
+            buyListing(p, l);
+            openAh(p, v);
+        }, 50, () -> openAh(p, v)));
+    }
+
+    private void buyListing(ServerPlayer p, Listing l) {
+        Konto buyer = konto(p);
+        ItemStack item = unpack(p, l.item);
+        if (!market.listings.contains(l) || l.expires <= System.currentTimeMillis() || item.isEmpty()) {
+            red(p, "This item is no longer available.");
+        } else if (buyer.geld < l.price) {
+            red(p, "Not enough money.");
+        } else {
+            market.listings.remove(l);
+            buyer.geld = Math.round((buyer.geld - l.price) * 100) / 100.0;
+            Konto seller = daten.spieler.get(l.seller);
+            if (seller != null) seller.geld = Math.round((seller.geld + l.price) * 100) / 100.0;
+            String name = item.getCount() + "x " + item.getHoverName().getString();
+            give(p, item);
+            saveMarket();
+            green(p, "✓ Bought " + name + " for " + money(l.price));
+            ServerPlayer online = p.level().getServer().getPlayerList().getPlayer(UUID.fromString(l.seller));
+            if (online != null) green(online, p.getScoreboardName() + " bought your " + name + " for "
+                    + money(l.price));
+        }
+    }
+
+    // Aktive und abgelaufene Angebote: Klick holt das Item zurück
+    private void openMyListings(ServerPlayer p, View v) {
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        int slot = 0;
+        for (Listing l : market.listings) {
+            if (!l.seller.equals(p.getStringUUID()) || slot >= 45) continue;
+            String state = l.expires > System.currentTimeMillis() ? "Time left: " + left(l.expires) : "EXPIRED";
+            box.setItem(slot, withLines(unpack(p, l.item), "Price: " + money(l.price), state,
+                    "Click to take it back"));
+            clicks.put(slot++, () -> {
+                ItemStack item = unpack(p, l.item);
+                if (!item.isEmpty() && market.listings.remove(l)) {
+                    give(p, item);
+                    saveMarket();
+                }
+                openMyListings(p, v);
+            });
+        }
+        box.setItem(49, icon(Items.ARROW, "Back to auction house"));
+        clicks.put(49, () -> openAh(p, v));
+        openInfo(p, box, "Auction House", clicks);
+    }
+
+    // ----- Orders -----
+
+    private int showOrders(CommandContext<CommandSourceStack> c, String search) throws CommandSyntaxException {
+        openOrders(c.getSource().getPlayerOrException(), new View(search, 0, 0, 0));
+        return 1;
+    }
+
+    private int createOrder(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        ServerPlayer p = c.getSource().getPlayerOrException();
+        String name = StringArgumentType.getString(c, "item");
+        double amount = parseAmount(StringArgumentType.getString(c, "amount"));
+        double each = parseAmount(StringArgumentType.getString(c, "price"));
+        Item item = BuiltInRegistries.ITEM.stream().filter(i -> id(i).equals(name)).findFirst().orElse(Items.AIR);
+        Konto k = konto(p);
+        if (item == Items.AIR) red(p, "Unknown item: " + name);
+        else if (amount < 1 || amount > 1_000_000 || amount != Math.floor(amount) || each < 0.01) {
+            red(p, "Usage: /order create <item> <amount> <price per item>, e.g. iron_ingot 1k 150");
+        } else if (market.orders.stream().filter(o -> o.owner.equals(p.getStringUUID()) && !o.closed).count() >= 10) {
+            red(p, "You already have 10 open orders.");
+        } else if (k.geld < amount * each) {
+            red(p, "Not enough money: " + money(amount * each) + " needed.");
+        } else {
+            // Geld wird sofort hinterlegt
+            k.geld = Math.round((k.geld - amount * each) * 100) / 100.0;
+            Order o = new Order();
+            o.id = market.nextId++;
+            o.owner = p.getStringUUID();
+            o.name = p.getScoreboardName();
+            o.item = name;
+            o.wanted = (int) amount;
+            o.each = each;
+            o.expires = System.currentTimeMillis() + 7 * 24 * HOUR;
+            market.orders.add(o);
+            saveMarket();
+            green(p, "✓ Order created: " + o.wanted + "x " + name + " for " + money(each) + " each.");
+        }
+        return 1;
+    }
+
+    private static Item itemByName(String name) {
+        return BuiltInRegistries.ITEM.stream().filter(i -> id(i).equals(name)).findFirst().orElse(Items.AIR);
+    }
+
+    private static ItemStack orderIcon(Order o, String extra) {
+        return withLines(new ItemStack(itemByName(o.item)), "Pays " + money(o.each) + " each",
+                "Delivered: " + o.delivered + " / " + o.wanted, "Paid: " + money(o.delivered * o.each),
+                "Buyer: " + o.name, o.closed ? "CLOSED" : "Time left: " + left(o.expires), extra);
+    }
+
+    private void openOrders(ServerPlayer p, View v) {
+        Comparator<Order> sort = switch (v.sort()) {
+            case 1 -> Comparator.<Order>comparingLong(o -> o.id).reversed();
+            case 2 -> Comparator.<Order>comparingInt(o -> o.delivered).reversed();
+            case 3 -> Comparator.<Order>comparingDouble(o -> o.delivered * o.each).reversed();
+            default -> Comparator.<Order>comparingDouble(o -> o.each).reversed();
+        };
+        List<Order> list = market.orders.stream()
+                .filter(o -> !o.closed && o.delivered < o.wanted
+                        && matches(new ItemStack(itemByName(o.item)), o.name, v))
+                .sorted(sort).toList();
+        int pages = Math.max(1, (list.size() + 44) / 45);
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        for (int i = 0; i < 45 && v.page() * 45 + i < list.size(); i++) {
+            Order o = list.get(v.page() * 45 + i);
+            box.setItem(i, orderIcon(o, "Click to deliver"));
+            clicks.put(i, () -> openDeliver(p, o, v));
+        }
+        bar(box, clicks, v, pages, ORDER_SORT, next -> openOrders(p, next), () -> openMyOrders(p, v),
+                "Your orders");
+        openInfo(p, box, "Orders", clicks);
+    }
+
+    private boolean fits(ItemStack s, Item item) {
+        return !s.isEmpty() && ItemStack.isSameItemSameComponents(clean(s), new ItemStack(item));
+    }
+
+    private void openDeliver(ServerPlayer p, Order o, View v) {
+        if (o.owner.equals(p.getStringUUID())) {
+            openMyOrders(p, v);
+            return;
+        }
+        Item item = itemByName(o.item);
+        int have = 0;
+        for (ItemStack s : p.getInventory().getNonEquipmentItems()) if (fits(s, item)) have += s.getCount();
+        int can = Math.min(have, o.wanted - o.delivered);
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        box.setItem(13, orderIcon(o, "You have: " + have));
+        int small = Math.min(64, can);
+        box.setItem(30, icon(Items.PAPER, "Deliver " + small, "You get " + money(small * o.each)));
+        clicks.put(30, () -> deliver(p, o, small, v));
+        box.setItem(32, icon(Items.EMERALD_BLOCK, "Deliver all (" + can + ")", "You get " + money(can * o.each)));
+        clicks.put(32, () -> deliver(p, o, can, v));
+        box.setItem(49, icon(Items.ARROW, "Back"));
+        clicks.put(49, () -> openOrders(p, v));
+        openInfo(p, box, "Orders", clicks);
+    }
+
+    private void deliver(ServerPlayer p, Order o, int amount, View v) {
+        Item item = itemByName(o.item);
+        int rest = market.orders.contains(o) && !o.closed ? Math.min(amount, o.wanted - o.delivered) : 0;
+        int moved = 0;
+        for (ItemStack s : p.getInventory().getNonEquipmentItems()) {
+            if (rest <= 0 || !fits(s, item)) continue;
+            int n = Math.min(rest, s.getCount());
+            s.shrink(n);
+            rest -= n;
+            moved += n;
+        }
+        if (moved > 0) {
+            o.delivered += moved;
+            Konto k = konto(p);
+            k.geld = Math.round((k.geld + moved * o.each) * 100) / 100.0;
+            saveMarket();
+            green(p, "✓ Delivered " + moved + "x for " + money(moved * o.each));
+            ServerPlayer owner = p.level().getServer().getPlayerList().getPlayer(UUID.fromString(o.owner));
+            if (owner != null) green(owner, p.getScoreboardName() + " delivered " + moved + "x " + o.item
+                    + " to your order.");
+        }
+        openOrders(p, v);
+    }
+
+    private void openMyOrders(ServerPlayer p, View v) {
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        int slot = 0;
+        for (Order o : market.orders) {
+            if (!o.owner.equals(p.getStringUUID()) || slot >= 45) continue;
+            box.setItem(slot, orderIcon(o, "To collect: " + (o.delivered - o.collected)));
+            clicks.put(slot++, () -> openMyOrder(p, o, v));
+        }
+        box.setItem(48, icon(Items.WRITABLE_BOOK, "New order", "/order create <item> <amount> <price>"));
+        box.setItem(49, icon(Items.ARROW, "Back to orders"));
+        clicks.put(49, () -> openOrders(p, v));
+        openInfo(p, box, "Orders", clicks);
+    }
+
+    private void openMyOrder(ServerPlayer p, Order o, View v) {
+        SimpleContainer box = new SimpleContainer(54);
+        Map<Integer, Runnable> clicks = new HashMap<>();
+        box.setItem(13, orderIcon(o, "To collect: " + (o.delivered - o.collected)));
+        box.setItem(30, icon(Items.CHEST, "Collect items"));
+        clicks.put(30, () -> {
+            collect(p, o);
+            if (market.orders.contains(o)) openMyOrder(p, o, v);
+            else openMyOrders(p, v);
+        });
+        if (!o.closed && o.delivered < o.wanted) {
+            box.setItem(32, icon(Items.REDSTONE_BLOCK, "Cancel order",
+                    "Refund: " + money((o.wanted - o.delivered) * o.each)));
+            clicks.put(32, () -> {
+                close(o);
+                saveMarket();
+                openMyOrders(p, v);
+            });
+        }
+        box.setItem(49, icon(Items.ARROW, "Back"));
+        clicks.put(49, () -> openMyOrders(p, v));
+        openInfo(p, box, "Orders", clicks);
+    }
+
+    // Nimmt so viel, wie ins Inventar passt
+    private void collect(ServerPlayer p, Order o) {
+        if (!market.orders.contains(o)) return;
+        Item item = itemByName(o.item);
+        while (o.collected < o.delivered) {
+            ItemStack s = new ItemStack(item);
+            int n = Math.min(s.getMaxStackSize(), o.delivered - o.collected);
+            s.setCount(n);
+            if (sellable(s)) s.set(DataComponents.LORE, priceLore(s));
+            p.getInventory().add(s);
+            o.collected += n - s.getCount();
+            if (!s.isEmpty()) break;
+        }
+        if ((o.closed || o.delivered >= o.wanted) && o.collected >= o.delivered) market.orders.remove(o);
+        saveMarket();
+    }
+
+    // Offenen Rest genau einmal erstatten
+    private void close(Order o) {
+        if (o.closed) return;
+        o.closed = true;
+        Konto k = daten.spieler.get(o.owner);
+        if (k != null) k.geld = Math.round((k.geld + (o.wanted - o.delivered) * o.each) * 100) / 100.0;
+        if (o.collected >= o.delivered) market.orders.remove(o);
+    }
+
+    private void expireOrders() {
+        long now = System.currentTimeMillis();
+        List<Order> old = market.orders.stream()
+                .filter(o -> !o.closed && o.delivered < o.wanted && o.expires <= now).toList();
+        if (old.isEmpty()) return;
+        old.forEach(this::close);
+        saveMarket();
+    }
+
     // ---------- Grünes Design ----------
 
     private static void refill(Container target, SimpleContainer source) {
@@ -2386,6 +2895,7 @@ public class CaneSell implements ModInitializer {
             }
         }
         if (ticks % 20 != 0) return;
+        expireOrders();
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             updateTools(p);
         }
