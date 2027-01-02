@@ -156,7 +156,7 @@ public class CaneSell implements ModInitializer {
             Path data = dir.resolve("data.json");
             daten = Files.exists(data) ? gson.fromJson(Files.readString(data), Daten.class) : new Daten();
         } catch (IOException e) {
-            throw new IllegalStateException("CaneSell konnte nicht laden", e);
+            throw new IllegalStateException("SchmokeySMP konnte nicht laden", e);
         }
 
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
@@ -237,11 +237,11 @@ public class CaneSell implements ModInitializer {
                 openShop(c.getSource().getPlayerOrException(), "start");
                 return 1;
             }));
-            // /schmoggiadmin preis <item> <betrag>, Betrag 0 = nicht verkaufbar
-            for (String adminName : List.of("schmoggiadmin", "smoggyadmin", "admin")) {
+            // /schmokeyadmin preis <item> <betrag>, Betrag 0 = nicht verkaufbar
+            for (String adminName : List.of("schmokeyadmin", "smokeyadmin", "admin")) {
             dispatcher.register(Commands.literal(adminName)
                     .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
-                    .executes(c -> reply(c, "/schmoggiadmin price <item> <amount> (0 removes) | shop <item> <amount> | money add/remove/set <player> <amount> | design | reload | reset"))
+                    .executes(c -> reply(c, "/schmokeyadmin price <item> <amount> (0 removes) | shop <item> <amount> | money add/remove/set <player> <amount> | design | reload | reset"))
                     .then(Commands.literal("price")
                             .then(Commands.argument("item", StringArgumentType.word())
                                     .then(Commands.argument("amount", DoubleArgumentType.doubleArg(0, 1e9))
@@ -2176,7 +2176,7 @@ public class CaneSell implements ModInitializer {
                 .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
         s.set(DataComponents.LORE, new ItemLore(List.of(
                 Component.literal("A souvenir from the first night of 2027"),
-                Component.literal("You were there. SchmoggiSMP"))));
+                Component.literal("You were there. SchmokeySMP"))));
         s.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
         CompoundTag tag = new CompoundTag();
         tag.putString("canesell_keepsake", "2027");
@@ -2265,7 +2265,7 @@ public class CaneSell implements ModInitializer {
 
     private ItemStack guide() {
         String[] pages = {
-                "Welcome to\nSchmoggiSMP!\n\nHold this book to get your first 10K $.\n\nRead on for tips!",
+                "Welcome to\nSchmokeySMP!\n\nHold this book to get your first 10K $.\n\nRead on for tips!",
                 "QUICK START\n\n1. Hold this book\n2. /daily\n3. Farm Sugar Cane\n4. /sell all\n5. Buy spawners",
                 "CURRENT META\n\nSugar Cane\n" + money(price(Items.SUGAR_CANE))
                         + " each\n\nBuild a big farm!",
@@ -2286,7 +2286,7 @@ public class CaneSell implements ModInitializer {
         for (String page : pages) content.add(Filterable.passThrough(Component.literal(page)));
         ItemStack s = new ItemStack(Items.WRITTEN_BOOK);
         s.set(DataComponents.WRITTEN_BOOK_CONTENT,
-                new WrittenBookContent(Filterable.passThrough("SchmoggiSMP Guide"), "SchmoggiSMP", 0, content, true));
+                new WrittenBookContent(Filterable.passThrough("SchmokeySMP Guide"), "SchmokeySMP", 0, content, true));
         CompoundTag tag = new CompoundTag();
         tag.putString("canesell_book", "guide");
         s.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
@@ -2853,13 +2853,13 @@ public class CaneSell implements ModInitializer {
     }
 
     private static final String PACK_URL = "https://github.com/fabiandopf/CaneSell/raw/main/CaneSell-Pack.zip";
-    private static final String PACK_SHA1 = "f45bd68ed406f87fa82b7603d7e9faab1269a112";
+    private static final String PACK_SHA1 = "dd1b4b7e5deda262c4ad0947d3913bc34e9a8f33";
     private static final UUID PACK_ID = UUID.nameUUIDFromBytes(PACK_URL.getBytes());
 
     private void sendPack(ServerPlayer p) {
         if (design) {
             p.connection.send(new ClientboundResourcePackPushPacket(PACK_ID, PACK_URL, PACK_SHA1, true,
-                    Optional.of(Component.literal("SchmoggiSMP menu design"))));
+                    Optional.of(Component.literal("SchmokeySMP menu design"))));
         } else {
             p.connection.send(new ClientboundResourcePackPopPacket(Optional.of(PACK_ID)));
         }
@@ -2905,7 +2905,7 @@ public class CaneSell implements ModInitializer {
     }
 
     private static Component sideTitle() {
-        Component name = Component.literal("SchmoggiSMP").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD);
+        Component name = Component.literal("SchmokeySMP").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD);
         if (!design) return name;
         return Component.empty()
                 .append(Component.literal("\uF803\uE003\uF804\uF805").withStyle(ChatFormatting.WHITE))
@@ -2965,6 +2965,12 @@ public class CaneSell implements ModInitializer {
             long minutes = p.getStats().getValue(Stats.CUSTOM.get(Stats.PLAY_TIME)) / 1200;
             p.connection.send(new ClientboundSetScorePacket("abstand", "canesell", 3,
                     Optional.of(Component.literal(" ")), Optional.of(BlankFormat.INSTANCE)));
+            p.connection.send(new ClientboundSetScorePacket("abstand2", "canesell", -1,
+                    Optional.of(Component.literal(" ")), Optional.of(BlankFormat.INSTANCE)));
+            p.connection.send(new ClientboundSetScorePacket("ziel1", "canesell", -2,
+                    Optional.of(Component.literal("  Avg. 10 players =").withStyle(ChatFormatting.YELLOW)), Optional.of(BlankFormat.INSTANCE)));
+            p.connection.send(new ClientboundSetScorePacket("ziel2", "canesell", -3,
+                    Optional.of(Component.literal("  server upgrade!").withStyle(ChatFormatting.YELLOW)), Optional.of(BlankFormat.INSTANCE)));
             p.connection.send(new ClientboundSetScorePacket("zeit", "canesell", 0,
                     Optional.of(Component.literal("  Playtime: " + playtime(minutes))),
                     Optional.of(BlankFormat.INSTANCE)));
@@ -2988,7 +2994,7 @@ public class CaneSell implements ModInitializer {
             Files.writeString(tmp, gson.toJson(value));
             Files.move(tmp, dir.resolve(file), StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
-            System.err.println("CaneSell: saving failed: " + e.getMessage());
+            System.err.println("SchmokeySMP: saving failed: " + e.getMessage());
         }
     }
 
